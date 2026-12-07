@@ -6,13 +6,34 @@ commands = [
   "setspawn", "spawn",
   "tpa", "tpahere", "tpaccept", "tpdeny", "tpatoggle",
   "back", "rtp",
-  "msg", "w", "tell", "r", "ignore", "socialspy", "nick", "afk", "broadcast", "bc",
+  "ignore", "socialspy", "nick", "afk", "broadcast", "bc",
   "kit", "kits",
   "fly", "god", "heal", "feed",
-  "gamemode", "gm", "gmc", "gms", "gma", "gmsp",
+  "gm", "gmc", "gms", "gma", "gmsp",
   "enderchest", "ec", "craft", "workbench", "wb", "trash", "disposal", "hat", "seen", "whois",
   "balance", "bal", "money", "pay", "baltop", "balancetop", "eco", "economy",
 ]
+
+# Built-in roots merged via replaces-builtin = true (permissions checked inside on_command).
+[[command]]
+name = "msg"
+replaces-builtin = true
+
+[[command]]
+name = "w"
+replaces-builtin = true
+
+[[command]]
+name = "tell"
+replaces-builtin = true
+
+[[command]]
+name = "r"
+replaces-builtin = true
+
+[[command]]
+name = "gamemode"
+replaces-builtin = true
 
 [command-permissions]
 "basics" = ["basics.admin", "essentials.admin"]
@@ -33,10 +54,6 @@ commands = [
 "tpatoggle" = ["basics.tpatoggle", "essentials.tpatoggle"]
 "back" = ["basics.back", "essentials.back"]
 "rtp" = ["basics.rtp", "essentials.rtp"]
-"msg" = ["basics.msg", "essentials.msg"]
-"w" = ["basics.msg", "essentials.msg"]
-"tell" = ["basics.msg", "essentials.msg"]
-"r" = ["basics.msg", "essentials.msg"]
 "ignore" = ["basics.ignore", "essentials.ignore"]
 "socialspy" = ["basics.socialspy", "essentials.socialspy"]
 "nick" = ["basics.nick", "essentials.nick"]
@@ -49,7 +66,6 @@ commands = [
 "god" = ["basics.god", "essentials.god"]
 "heal" = ["basics.heal", "essentials.heal"]
 "feed" = ["basics.feed", "essentials.feed"]
-"gamemode" = ["basics.gamemode", "essentials.gamemode"]
 "gm" = ["basics.gamemode", "essentials.gamemode"]
 "gmc" = ["basics.gamemode", "essentials.gamemode"]
 "gms" = ["basics.gamemode", "essentials.gamemode"]
