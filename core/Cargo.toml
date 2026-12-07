@@ -1,0 +1,11 @@
+[package]
+name = "basics-core"
+description = "Pure-Rust configuration, persistence, teleport warmup, kit, and fixed-point economy logic for the BeichenMC Basics WASM plugin."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_yaml.workspace = true

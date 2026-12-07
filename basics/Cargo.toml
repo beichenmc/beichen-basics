@@ -1,0 +1,17 @@
+[package]
+name = "basics"
+description = "Independent Rust/WASM server essentials plugin for BeichenMC with EssentialsX-compatible commands, permissions, and optional built-in economy."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+beichen-plugin-bindings.workspace = true
+beichen-plugin-fmt.workspace = true
+basics-core = { path = "../core" }
+parking_lot.workspace = true
+serde_yaml.workspace = true

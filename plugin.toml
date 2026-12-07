@@ -1,0 +1,125 @@
+# beichen-basics — Modular server essentials, teleportation, utilities, and optional economy.
+commands = [
+  "basics",
+  "sethome", "home", "delhome", "homes",
+  "setwarp", "warp", "delwarp", "warps",
+  "setspawn", "spawn",
+  "tpa", "tpahere", "tpaccept", "tpdeny", "tpatoggle",
+  "back", "rtp",
+  "msg", "w", "tell", "r", "ignore", "socialspy", "nick", "afk", "broadcast", "bc",
+  "kit", "kits",
+  "fly", "god", "heal", "feed",
+  "gamemode", "gm", "gmc", "gms", "gma", "gmsp",
+  "enderchest", "ec", "craft", "workbench", "wb", "trash", "disposal", "hat", "seen", "whois",
+  "balance", "bal", "money", "pay", "baltop", "balancetop", "eco", "economy",
+]
+
+[command-permissions]
+"basics" = ["basics.admin", "essentials.admin"]
+"sethome" = ["basics.sethome", "essentials.sethome"]
+"home" = ["basics.home", "essentials.home"]
+"delhome" = ["basics.delhome", "essentials.delhome"]
+"homes" = ["basics.home", "essentials.home"]
+"setwarp" = ["basics.setwarp", "essentials.setwarp"]
+"warp" = ["basics.warp", "essentials.warp"]
+"delwarp" = ["basics.delwarp", "essentials.delwarp"]
+"warps" = ["basics.warp", "essentials.warp"]
+"setspawn" = ["basics.setspawn", "essentials.setspawn"]
+"spawn" = ["basics.spawn", "essentials.spawn"]
+"tpa" = ["basics.tpa", "essentials.tpa"]
+"tpahere" = ["basics.tpahere", "essentials.tpahere"]
+"tpaccept" = ["basics.tpaccept", "essentials.tpaccept"]
+"tpdeny" = ["basics.tpdeny", "essentials.tpdeny"]
+"tpatoggle" = ["basics.tpatoggle", "essentials.tpatoggle"]
+"back" = ["basics.back", "essentials.back"]
+"rtp" = ["basics.rtp", "essentials.rtp"]
+"msg" = ["basics.msg", "essentials.msg"]
+"w" = ["basics.msg", "essentials.msg"]
+"tell" = ["basics.msg", "essentials.msg"]
+"r" = ["basics.msg", "essentials.msg"]
+"ignore" = ["basics.ignore", "essentials.ignore"]
+"socialspy" = ["basics.socialspy", "essentials.socialspy"]
+"nick" = ["basics.nick", "essentials.nick"]
+"afk" = ["basics.afk", "essentials.afk"]
+"broadcast" = ["basics.broadcast", "essentials.broadcast"]
+"bc" = ["basics.broadcast", "essentials.broadcast"]
+"kit" = ["basics.kit", "essentials.kit"]
+"kits" = ["basics.kit", "essentials.kit"]
+"fly" = ["basics.fly", "essentials.fly"]
+"god" = ["basics.god", "essentials.god"]
+"heal" = ["basics.heal", "essentials.heal"]
+"feed" = ["basics.feed", "essentials.feed"]
+"gamemode" = ["basics.gamemode", "essentials.gamemode"]
+"gm" = ["basics.gamemode", "essentials.gamemode"]
+"gmc" = ["basics.gamemode", "essentials.gamemode"]
+"gms" = ["basics.gamemode", "essentials.gamemode"]
+"gma" = ["basics.gamemode", "essentials.gamemode"]
+"gmsp" = ["basics.gamemode", "essentials.gamemode"]
+"enderchest" = ["basics.enderchest", "essentials.enderchest"]
+"ec" = ["basics.enderchest", "essentials.enderchest"]
+"craft" = ["basics.workbench", "essentials.workbench"]
+"workbench" = ["basics.workbench", "essentials.workbench"]
+"wb" = ["basics.workbench", "essentials.workbench"]
+"trash" = ["basics.trash", "essentials.trash"]
+"disposal" = ["basics.trash", "essentials.trash"]
+"hat" = ["basics.hat", "essentials.hat"]
+"seen" = ["basics.seen", "essentials.seen"]
+"whois" = ["basics.whois", "essentials.whois"]
+"balance" = ["basics.balance", "essentials.balance"]
+"bal" = ["basics.balance", "essentials.balance"]
+"money" = ["basics.balance", "essentials.balance"]
+"pay" = ["basics.pay", "essentials.pay"]
+"baltop" = ["basics.balancetop", "essentials.balancetop"]
+"balancetop" = ["basics.balancetop", "essentials.balancetop"]
+"eco" = ["basics.eco", "essentials.eco"]
+"economy" = ["basics.eco", "essentials.eco"]
+
+[permissions]
+"basics.sethome" = "true"
+"basics.home" = "true"
+"basics.delhome" = "true"
+"basics.warp" = "true"
+"basics.spawn" = "true"
+"basics.tpa" = "true"
+"basics.tpahere" = "true"
+"basics.tpaccept" = "true"
+"basics.tpdeny" = "true"
+"basics.tpatoggle" = "true"
+"basics.back" = "true"
+"basics.rtp" = "true"
+"basics.msg" = "true"
+"basics.ignore" = "true"
+"basics.afk" = "true"
+"basics.kit" = "true"
+"basics.kits.starter" = "true"
+"basics.trash" = "true"
+"basics.balance" = "true"
+"basics.pay" = "true"
+"basics.balancetop" = "true"
+"basics.setwarp" = "op"
+"basics.delwarp" = "op"
+"basics.setspawn" = "op"
+"basics.socialspy" = "op"
+"basics.nick" = "op"
+"basics.broadcast" = "op"
+"basics.fly" = "op"
+"basics.fly.others" = "op"
+"basics.god" = "op"
+"basics.heal" = "op"
+"basics.heal.others" = "op"
+"basics.feed" = "op"
+"basics.feed.others" = "op"
+"basics.gamemode" = "op"
+"basics.gamemode.others" = "op"
+"basics.enderchest" = "op"
+"basics.enderchest.others" = "op"
+"basics.workbench" = "op"
+"basics.hat" = "op"
+"basics.seen" = "op"
+"basics.whois" = "op"
+"basics.eco" = "op"
+"basics.admin" = "op"
+
+[limits]
+memory_mib = 32
+call_budget_ms = 25
