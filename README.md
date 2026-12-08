@@ -2,7 +2,7 @@
 
 Independent Rust/WASM server essentials plugin for BeichenMC with EssentialsX-compatible commands, dual permission nodes (`basics.*` and `essentials.*`), modular feature toggles, and optional built-in fixed-point economy.
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
 
 ## Features
 
