@@ -84,8 +84,13 @@ struct Runtime {
     /// Scheduled task IDs.
     housekeeping_task: u32,
     warmup_task: Option<u32>,
+    /// One-shot deferred fly/god restore tasks (`task_id -> player_uuid`) so first-time
+    /// non-op joins waiting on async permissions still restore persisted fly/god.
+    pending_perm_restores: HashMap<u32, String>,
     last_save_ms: i64,
 }
+
+const JOIN_PERM_RETRY_TICKS: u32 = 10;
 
 static RUNTIME: LazyLock<Mutex<Option<Runtime>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -2063,6 +2068,7 @@ impl Guest for BasicsPlugin {
             open_guis: HashMap::new(),
             housekeeping_task,
             warmup_task: None,
+            pending_perm_restores: HashMap::new(),
             last_save_ms: clock::now_millis(),
         });
 
@@ -2078,6 +2084,10 @@ impl Guest for BasicsPlugin {
             if let Some(tid) = rt.warmup_task.take() {
                 scheduler::cancel_task(tid);
             }
+            for tid in rt.pending_perm_restores.keys().copied().collect::<Vec<_>>() {
+                scheduler::cancel_task(tid);
+            }
+            rt.pending_perm_restores.clear();
             rt.save_if_dirty(true);
         }
     }
@@ -2104,19 +2114,32 @@ impl Guest for BasicsPlugin {
                         let json = mm_json(&legacy_to_mm(&nick));
                         player::set_chat_name(&uid, Some(&json));
                     }
-                    if p.fly && has_perm_uid(&uid, "fly") {
-                        player::set_flight(
-                            &uid,
-                            Flight {
-                                allow: true,
-                                flying: false,
-                                fly_speed: 0.05,
-                            },
-                        );
+                    let mut needs_perm_retry = false;
+                    if p.fly {
+                        if has_perm_uid(&uid, "fly") {
+                            player::set_flight(
+                                &uid,
+                                Flight {
+                                    allow: true,
+                                    flying: false,
+                                    fly_speed: 0.05,
+                                },
+                            );
+                        } else {
+                            needs_perm_retry = true;
+                        }
                     }
-                    if p.god && has_perm_uid(&uid, "god") {
-                        rt.god_players.insert(uid.clone());
-                        rt.sync_dynamic_listeners();
+                    if p.god {
+                        if has_perm_uid(&uid, "god") {
+                            rt.god_players.insert(uid.clone());
+                            rt.sync_dynamic_listeners();
+                        } else {
+                            needs_perm_retry = true;
+                        }
+                    }
+                    if needs_perm_retry {
+                        let tid = scheduler::run_task_later(JOIN_PERM_RETRY_TICKS);
+                        rt.pending_perm_restores.insert(tid, uid.clone());
                     }
                 }
 
@@ -2378,6 +2401,28 @@ impl Guest for BasicsPlugin {
             return;
         };
         let now = clock::now_millis();
+
+        if let Some(uid) = rt.pending_perm_restores.remove(&task_id) {
+            if server::get_player_info(&uid).is_some()
+                && let Some(p) = rt.store.player(&uid).cloned()
+            {
+                if p.fly && has_perm_uid(&uid, "fly") {
+                    player::set_flight(
+                        &uid,
+                        Flight {
+                            allow: true,
+                            flying: false,
+                            fly_speed: 0.05,
+                        },
+                    );
+                }
+                if p.god && !rt.god_players.contains(&uid) && has_perm_uid(&uid, "god") {
+                    rt.god_players.insert(uid);
+                    rt.sync_dynamic_listeners();
+                }
+            }
+            return;
+        }
 
         if rt.warmup_task == Some(task_id) {
             let ready = rt.store.drain_ready_teleports(now);
