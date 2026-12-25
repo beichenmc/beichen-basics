@@ -1,0 +1,978 @@
+/// Command handlers for `xb_basics`: homes, warps, spawn, TPA, back/RTP,
+/// social messaging, utilities, kits, fixed-point economy, and admin status/reload.
+namespace xb_basics
+
+priv fn reply_cancel(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn is_op(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.actor_op_level >= 2u8 || ctx.actor_name == "CONSOLE"
+}
+
+priv fn deny_op(mut ctx: xb_api.HotPluginContext) -> i32 {
+    reply_cancel(mut ctx, "[Basics] Permission denied (requires op level 2+).")
+}
+
+priv fn teleport_with_back(
+    mut ctx: xb_api.HotPluginContext,
+    target_id: u64,
+    target_lower: str,
+    prev_loc: SavedLoc,
+    dest: SavedLoc,
+) {
+    set_back(mut ctx, target_lower, prev_loc)
+    ctx.emit_teleport_world(target_id, dest.world, dest.x, dest.y, dest.z, dest.yaw, dest.pitch)
+}
+
+priv fn parse_gamemode(raw: str) -> Option<u8> {
+    let m = norm_key(raw)
+    if m == "0" || m == "survival" || m == "s" {
+        return .Some(0u8)
+    }
+    if m == "1" || m == "creative" || m == "c" {
+        return .Some(1u8)
+    }
+    if m == "2" || m == "adventure" || m == "a" {
+        return .Some(2u8)
+    }
+    if m == "3" || m == "spectator" || m == "sp" {
+        return .Some(3u8)
+    }
+    .None
+}
+
+priv fn gamemode_label(gm: u8) -> str {
+    if gm == 0u8 { "survival" }
+    else if gm == 1u8 { "creative" }
+    else if gm == 2u8 { "adventure" }
+    else if gm == 3u8 { "spectator" }
+    else { "unknown" }
+}
+
+/// Resolves an optional target argument to `(target_id, target_lower, target_display)`.
+priv fn resolve_target_arg(
+    ctx: xb_api.HotPluginContext,
+    raw_opt: Option<str>,
+) -> Result<(u64, str, str), str> {
+    if raw_opt is .Some(raw) {
+        let lower = norm_key(raw)
+        if lower.is_empty() {
+            return .Err(xb_api.own_str("[Basics] Invalid player name."))
+        }
+        let .Some(tid) = resolve_player_id(ctx, lower) else {
+            return .Err(xb_api.own_str("[Basics] Player '$raw' not found."))
+        }
+        let display = resolve_display_name(ctx, lower)
+        return .Ok((tid, lower, display))
+    }
+    let self_lower = norm_key(ctx.actor_name)
+    let self_display = xb_api.own_str(ctx.actor_name)
+    .Ok((ctx.actor_id, self_lower, self_display))
+}
+
+priv fn notify_socialspies(
+    mut ctx: xb_api.HotPluginContext,
+    sender_lower: str,
+    sender_display: str,
+    receiver_lower: str,
+    receiver_display: str,
+    msg: str,
+) {
+    let spies = list_socialspies(ctx)
+    for i in 0u64..spies.len() {
+        let spy = spies[i]
+        if spy == sender_lower || spy == receiver_lower {
+            continue
+        }
+        if !is_player_online(ctx, spy) {
+            continue
+        }
+        if resolve_player_id(ctx, spy) is .Some(sid) {
+            ctx.emit_message(sid, "[Spy] $sender_display -> $receiver_display: $msg")
+        }
+    }
+}
+
+priv fn send_private_message(
+    mut ctx: xb_api.HotPluginContext,
+    target_raw: str,
+    msg: str,
+) -> i32 {
+    if msg.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] Message cannot be empty.")
+    }
+    let sender_lower = norm_key(ctx.actor_name)
+    let sender_shown = resolve_shown_name(ctx, sender_lower)
+    let target_lower = norm_key(target_raw)
+    if target_lower.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] Invalid recipient.")
+    }
+    if target_lower == sender_lower {
+        return reply_cancel(mut ctx, "[Basics] You cannot message yourself.")
+    }
+    if !is_player_online(ctx, target_lower) {
+        return reply_cancel(mut ctx, "[Basics] Player '$target_raw' is not online.")
+    }
+    let .Some(target_id) = resolve_player_id(ctx, target_lower) else {
+        return reply_cancel(mut ctx, "[Basics] Player '$target_raw' is not online.")
+    }
+    if is_ignoring(ctx, target_lower, sender_lower) {
+        return reply_cancel(mut ctx, "[Basics] That player is ignoring your messages.")
+    }
+    let target_shown = resolve_shown_name(ctx, target_lower)
+    set_reply_partner(mut ctx, sender_lower, target_lower)
+    set_reply_partner(mut ctx, target_lower, sender_lower)
+    ctx.emit_message(target_id, "[$sender_shown -> you] $msg")
+    notify_socialspies(mut ctx, sender_lower, sender_shown, target_lower, target_shown, msg)
+    reply_cancel(mut ctx, "[you -> $target_shown] $msg")
+}
+
+// ---------------------------------------------------------------------------
+// Homes
+// ---------------------------------------------------------------------------
+
+priv fn cmd_sethome(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    let raw_name = if toks.len() >= 2u64 { toks[1] } else { "home" }
+    if !is_valid_loc_name(raw_name) {
+        return reply_cancel(mut ctx, "[Basics] Invalid home name '$raw_name' (use 1-32 letters, digits, _, -).")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let home_lower = norm_key(raw_name)
+    let already_exists = get_home(ctx, actor_lower, home_lower).is_some()
+    if !already_exists && !is_op(ctx) {
+        let limit = cfg_max_homes(ctx).cast_unsigned()
+        let current = list_homes(ctx, actor_lower).len()
+        if current >= limit {
+            return reply_cancel(mut ctx, "[Basics] Home limit reached ($current/$limit).")
+        }
+    }
+    let loc = actor_current_loc(ctx)
+    set_home(mut ctx, actor_lower, home_lower, loc)
+    reply_cancel(mut ctx, "[Basics] Home '$home_lower' set.")
+}
+
+priv fn cmd_home(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    let raw_name = if toks.len() >= 2u64 { toks[1] } else { "home" }
+    let actor_lower = norm_key(ctx.actor_name)
+    let home_lower = norm_key(raw_name)
+    let .Some(dest) = get_home(ctx, actor_lower, home_lower) else {
+        return reply_cancel(mut ctx, "[Basics] Home '$home_lower' not found.")
+    }
+    let prev = actor_current_loc(ctx)
+    teleport_with_back(mut ctx, ctx.actor_id, actor_lower, prev, dest)
+    reply_cancel(mut ctx, "[Basics] Teleported to home '$home_lower'.")
+}
+
+priv fn cmd_delhome(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    let raw_name = if toks.len() >= 2u64 { toks[1] } else { "home" }
+    let actor_lower = norm_key(ctx.actor_name)
+    let home_lower = norm_key(raw_name)
+    if delete_home(mut ctx, actor_lower, home_lower) {
+        return reply_cancel(mut ctx, "[Basics] Deleted home '$home_lower'.")
+    }
+    reply_cancel(mut ctx, "[Basics] Home '$home_lower' not found.")
+}
+
+priv fn cmd_homes(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let actor_lower = norm_key(ctx.actor_name)
+    let homes = list_homes(ctx, actor_lower)
+    if homes.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] You have no homes set.")
+    }
+    let joined = std.text.join(homes, ", ")
+    reply_cancel(mut ctx, "[Basics] Homes (${homes.len()}): $joined")
+}
+
+// ---------------------------------------------------------------------------
+// Warps & Spawn
+// ---------------------------------------------------------------------------
+
+priv fn cmd_setwarp(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /setwarp <name>")
+    }
+    let raw_name = toks[1]
+    if !is_valid_loc_name(raw_name) {
+        return reply_cancel(mut ctx, "[Basics] Invalid warp name '$raw_name'.")
+    }
+    let warp_lower = norm_key(raw_name)
+    set_warp(mut ctx, warp_lower, actor_current_loc(ctx))
+    reply_cancel(mut ctx, "[Basics] Warp '$warp_lower' set.")
+}
+
+priv fn cmd_warp(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() < 2u64 {
+        return cmd_warps(mut ctx)
+    }
+    let warp_lower = norm_key(toks[1])
+    let .Some(dest) = get_warp(ctx, warp_lower) else {
+        return reply_cancel(mut ctx, "[Basics] Warp '$warp_lower' not found.")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let prev = actor_current_loc(ctx)
+    teleport_with_back(mut ctx, ctx.actor_id, actor_lower, prev, dest)
+    reply_cancel(mut ctx, "[Basics] Teleported to warp '$warp_lower'.")
+}
+
+priv fn cmd_delwarp(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /delwarp <name>")
+    }
+    let warp_lower = norm_key(toks[1])
+    if delete_warp(mut ctx, warp_lower) {
+        return reply_cancel(mut ctx, "[Basics] Deleted warp '$warp_lower'.")
+    }
+    reply_cancel(mut ctx, "[Basics] Warp '$warp_lower' not found.")
+}
+
+priv fn cmd_warps(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let warps = list_warps(ctx)
+    if warps.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] No warps have been set.")
+    }
+    let joined = std.text.join(warps, ", ")
+    reply_cancel(mut ctx, "[Basics] Warps (${warps.len()}): $joined")
+}
+
+priv fn cmd_setspawn(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    let loc = actor_current_loc(ctx)
+    set_spawn(mut ctx, loc)
+    reply_cancel(mut ctx, "[Basics] Spawn set in '${loc.world}'.")
+}
+
+priv fn cmd_spawn(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let .Some(dest) = get_spawn(ctx) else {
+        return reply_cancel(mut ctx, "[Basics] Spawn has not been set.")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let prev = actor_current_loc(ctx)
+    teleport_with_back(mut ctx, ctx.actor_id, actor_lower, prev, dest)
+    reply_cancel(mut ctx, "[Basics] Teleported to spawn.")
+}
+
+// ---------------------------------------------------------------------------
+// TPA
+// ---------------------------------------------------------------------------
+
+priv fn cmd_tpa_send(mut ctx: xb_api.HotPluginContext, toks: [str], kind: u8) -> i32 {
+    let label = if kind == TPA_KIND_HERE { "tpahere" } else { "tpa" }
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /$label <player>")
+    }
+    let sender_lower = norm_key(ctx.actor_name)
+    let sender_name = xb_api.own_str(ctx.actor_name)
+    let target_raw = toks[1]
+    let target_lower = norm_key(target_raw)
+    if target_lower == sender_lower {
+        return reply_cancel(mut ctx, "[Basics] You cannot send a teleport request to yourself.")
+    }
+    if !is_player_online(ctx, target_lower) {
+        return reply_cancel(mut ctx, "[Basics] Player '$target_raw' is not online.")
+    }
+    let .Some(target_id) = resolve_player_id(ctx, target_lower) else {
+        return reply_cancel(mut ctx, "[Basics] Player '$target_raw' is not online.")
+    }
+    if !is_tpa_enabled(ctx, target_lower) {
+        return reply_cancel(mut ctx, "[Basics] That player has teleport requests disabled.")
+    }
+    if is_ignoring(ctx, target_lower, sender_lower) {
+        return reply_cancel(mut ctx, "[Basics] That player is ignoring your requests.")
+    }
+    let cur_loc = actor_current_loc(ctx)
+    let expires_tick = ctx.tick + cfg_tpa_expiry_ticks(ctx)
+    let req = TpaReq {
+        requester_id: ctx.actor_id,
+        requester_lower: xb_api.own_str(sender_lower),
+        requester_name: xb_api.own_str(sender_name),
+        kind,
+        expires_tick,
+        req_world: cur_loc.world,
+        req_x: cur_loc.x,
+        req_y: cur_loc.y,
+        req_z: cur_loc.z,
+    }
+    set_tpa_request(mut ctx, target_lower, req)
+    let target_display = resolve_display_name(ctx, target_lower)
+    if kind == TPA_KIND_HERE {
+        ctx.emit_message(target_id, "[Basics] $sender_name requested you teleport to them. /tpaccept or /tpdeny.")
+        return reply_cancel(mut ctx, "[Basics] Sent /tpahere request to $target_display.")
+    }
+    ctx.emit_message(target_id, "[Basics] $sender_name requested to teleport to you. /tpaccept or /tpdeny.")
+    reply_cancel(mut ctx, "[Basics] Sent /tpa request to $target_display.")
+}
+
+priv fn cmd_tpaccept(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let target_lower = norm_key(ctx.actor_name)
+    let .Some(req) = take_tpa_request(mut ctx, target_lower) else {
+        return reply_cancel(mut ctx, "[Basics] You have no pending teleport requests.")
+    }
+    if ctx.tick >= req.expires_tick {
+        return reply_cancel(mut ctx, "[Basics] That teleport request has expired.")
+    }
+    if !is_player_online(ctx, req.requester_lower) {
+        return reply_cancel(mut ctx, "[Basics] ${req.requester_name} is no longer online.")
+    }
+    let target_loc = actor_current_loc(ctx)
+    let req_loc = SavedLoc {
+        world: xb_api.own_str(req.req_world),
+        x: req.req_x,
+        y: req.req_y,
+        z: req.req_z,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+    }
+    if req.kind == TPA_KIND_HERE {
+        teleport_with_back(mut ctx, ctx.actor_id, target_lower, target_loc, req_loc)
+        ctx.emit_message(req.requester_id, "[Basics] ${ctx.actor_name} accepted your /tpahere request.")
+        return reply_cancel(mut ctx, "[Basics] Accepted /tpahere from ${req.requester_name}.")
+    }
+    let prev_req_loc = get_last_loc(ctx, req.requester_lower) ?? req_loc
+    teleport_with_back(mut ctx, req.requester_id, req.requester_lower, prev_req_loc, target_loc)
+    ctx.emit_message(req.requester_id, "[Basics] ${ctx.actor_name} accepted your /tpa request.")
+    reply_cancel(mut ctx, "[Basics] Accepted /tpa from ${req.requester_name}.")
+}
+
+priv fn cmd_tpdeny(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let target_lower = norm_key(ctx.actor_name)
+    let .Some(req) = take_tpa_request(mut ctx, target_lower) else {
+        return reply_cancel(mut ctx, "[Basics] You have no pending teleport requests.")
+    }
+    if is_player_online(ctx, req.requester_lower) && req.requester_id > 0u64 {
+        ctx.emit_message(req.requester_id, "[Basics] ${ctx.actor_name} denied your teleport request.")
+    }
+    reply_cancel(mut ctx, "[Basics] Denied teleport request from ${req.requester_name}.")
+}
+
+priv fn cmd_tpatoggle(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let actor_lower = norm_key(ctx.actor_name)
+    let next = !is_tpa_enabled(ctx, actor_lower)
+    set_tpa_enabled(mut ctx, actor_lower, next)
+    let state_word = if next { "enabled" } else { "disabled" }
+    reply_cancel(mut ctx, "[Basics] Teleport requests $state_word.")
+}
+
+// ---------------------------------------------------------------------------
+// Back & RTP
+// ---------------------------------------------------------------------------
+
+priv fn cmd_back(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let actor_lower = norm_key(ctx.actor_name)
+    let .Some(dest) = get_back(ctx, actor_lower) else {
+        return reply_cancel(mut ctx, "[Basics] No previous location recorded.")
+    }
+    let prev = actor_current_loc(ctx)
+    teleport_with_back(mut ctx, ctx.actor_id, actor_lower, prev, dest)
+    reply_cancel(mut ctx, "[Basics] Returned to your previous location.")
+}
+
+priv fn cmd_rtp(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let actor_lower = norm_key(ctx.actor_name)
+    let cooldown = cfg_rtp_cooldown_ticks(ctx)
+    if !is_op(ctx) && cooldown > 0u64 {
+        if get_rtp_last_tick(ctx, actor_lower) is .Some(last_tick) {
+            if ctx.tick >= last_tick && (ctx.tick - last_tick) < cooldown {
+                let left = cooldown - (ctx.tick - last_tick)
+                let secs = (left + 19u64) / 20u64
+                return reply_cancel(mut ctx, "[Basics] /rtp is on cooldown (${secs}s remaining).")
+            }
+        }
+    }
+    let min_r = cfg_rtp_min_radius(ctx)
+    let max_r = cfg_rtp_max_radius(ctx)
+    let (rx, rz) = compute_rtp_coords(actor_lower, ctx.tick, min_r, max_r)
+    let world = if ctx.world_name.is_empty() {
+        xb_api.own_str("world")
+    } else {
+        xb_api.own_str(ctx.world_name)
+    }
+    let dest = SavedLoc {
+        world,
+        x: rx.to_f64() + 0.5,
+        y: RTP_SAFE_Y,
+        z: rz.to_f64() + 0.5,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+    }
+    let prev = actor_current_loc(ctx)
+    set_rtp_last_tick(mut ctx, actor_lower, ctx.tick)
+    teleport_with_back(mut ctx, ctx.actor_id, actor_lower, prev, dest)
+    reply_cancel(mut ctx, "[Basics] Randomly teleported to ($rx, 72, $rz) in '${dest.world}'.")
+}
+
+// ---------------------------------------------------------------------------
+// Social
+// ---------------------------------------------------------------------------
+
+priv fn cmd_msg(mut ctx: xb_api.HotPluginContext, toks: [str], body: str) -> i32 {
+    if toks.len() < 3u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /msg <player> <message>")
+    }
+    let msg = tail_after_tokens(body, 2u64)
+    send_private_message(mut ctx, toks[1], msg)
+}
+
+priv fn cmd_reply(mut ctx: xb_api.HotPluginContext, toks: [str], body: str) -> i32 {
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /r <message>")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let .Some(partner_lower) = get_reply_partner(ctx, actor_lower) else {
+        return reply_cancel(mut ctx, "[Basics] You have nobody to reply to.")
+    }
+    let msg = tail_after_tokens(body, 1u64)
+    send_private_message(mut ctx, partner_lower, msg)
+}
+
+priv fn cmd_ignore(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /ignore <player>")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let target_lower = norm_key(toks[1])
+    if target_lower.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] Invalid player name.")
+    }
+    if target_lower == actor_lower {
+        return reply_cancel(mut ctx, "[Basics] You cannot ignore yourself.")
+    }
+    let now_ignored = toggle_ignore(mut ctx, actor_lower, target_lower)
+    let display = resolve_display_name(ctx, target_lower)
+    if now_ignored {
+        return reply_cancel(mut ctx, "[Basics] Now ignoring $display.")
+    }
+    reply_cancel(mut ctx, "[Basics] Stopped ignoring $display.")
+}
+
+priv fn cmd_socialspy(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let next = !is_socialspy(ctx, actor_lower)
+    set_socialspy(mut ctx, actor_lower, next)
+    let state_word = if next { "enabled" } else { "disabled" }
+    reply_cancel(mut ctx, "[Basics] Social spy $state_word.")
+}
+
+priv fn cmd_nick(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /nick <name|off>")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let raw = toks[1].trim()
+    if norm_key(raw) == "off" || norm_key(raw) == "reset" || norm_key(raw) == "clear" {
+        set_nick(mut ctx, actor_lower, "")
+        return reply_cancel(mut ctx, "[Basics] Nickname cleared.")
+    }
+    if !is_valid_nick(raw) {
+        return reply_cancel(mut ctx, "[Basics] Invalid nickname (1-$DEFAULT_MAX_NICK_LEN printable ASCII characters, no spaces).")
+    }
+    set_nick(mut ctx, actor_lower, raw)
+    reply_cancel(mut ctx, "[Basics] Nickname set to '$raw'.")
+}
+
+priv fn cmd_afk(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let actor_lower = norm_key(ctx.actor_name)
+    let shown = resolve_shown_name(ctx, actor_lower)
+    let next = !is_afk(ctx, actor_lower)
+    set_afk(mut ctx, actor_lower, next)
+    if next {
+        ctx.emit_broadcast("$shown is now AFK.")
+        return reply_cancel(mut ctx, "[Basics] You are now AFK.")
+    }
+    ctx.emit_broadcast("$shown is no longer AFK.")
+    reply_cancel(mut ctx, "[Basics] You are no longer AFK.")
+}
+
+priv fn cmd_broadcast(mut ctx: xb_api.HotPluginContext, toks: [str], body: str) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /bc <message>")
+    }
+    let msg = tail_after_tokens(body, 1u64)
+    if msg.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] Broadcast message cannot be empty.")
+    }
+    ctx.emit_broadcast("[Broadcast] $msg")
+    reply_cancel(mut ctx, "[Basics] Broadcast sent.")
+}
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+
+priv fn apply_gamemode(mut ctx: xb_api.HotPluginContext, mode_u8: u8, target_opt: Option<str>) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    let resolved = match resolve_target_arg(ctx, target_opt) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, e) },
+    }
+    let target_id = resolved.0
+    let target_lower = resolved.1
+    let target_display = resolved.2
+    ctx.emit_set_gamemode(target_id, mode_u8)
+    let label = gamemode_label(mode_u8)
+    let self_lower = norm_key(ctx.actor_name)
+    if target_lower != self_lower {
+        ctx.emit_message(target_id, "[Basics] Your gamemode was set to $label.")
+        return reply_cancel(mut ctx, "[Basics] Set $target_display's gamemode to $label.")
+    }
+    reply_cancel(mut ctx, "[Basics] Gamemode set to $label.")
+}
+
+priv fn cmd_gamemode(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    if toks.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /gamemode <survival|creative|adventure|spectator> [player]")
+    }
+    let .Some(mode_u8) = parse_gamemode(toks[1]) else {
+        return reply_cancel(mut ctx, "[Basics] Unknown gamemode '${toks[1]}'.")
+    }
+    let target_opt: Option<str> = if toks.len() >= 3u64 { .Some(xb_api.own_str(toks[2])) } else { .None }
+    apply_gamemode(mut ctx, mode_u8, target_opt)
+}
+
+priv fn cmd_heal(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    let target_opt: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+    let resolved = match resolve_target_arg(ctx, target_opt) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, e) },
+    }
+    let target_id = resolved.0
+    let target_lower = resolved.1
+    let target_display = resolved.2
+    ctx.emit_set_health(target_id, 20.0f32, 20)
+    let self_lower = norm_key(ctx.actor_name)
+    if target_lower != self_lower {
+        ctx.emit_message(target_id, "[Basics] You have been healed.")
+        return reply_cancel(mut ctx, "[Basics] Healed $target_display.")
+    }
+    reply_cancel(mut ctx, "[Basics] You have been healed.")
+}
+
+priv fn cmd_feed(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    let target_opt: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+    let resolved = match resolve_target_arg(ctx, target_opt) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, e) },
+    }
+    let target_id = resolved.0
+    let target_lower = resolved.1
+    let target_display = resolved.2
+    let self_lower = norm_key(ctx.actor_name)
+    let keep_hp: f32 = if target_lower == self_lower && ctx.actor_health > 0.0f32 {
+        ctx.actor_health
+    } else {
+        20.0f32
+    }
+    ctx.emit_set_health(target_id, keep_hp, 20)
+    if target_lower != self_lower {
+        ctx.emit_message(target_id, "[Basics] Your hunger has been restored.")
+        return reply_cancel(mut ctx, "[Basics] Fed $target_display.")
+    }
+    reply_cancel(mut ctx, "[Basics] Your hunger has been restored.")
+}
+
+priv fn cmd_fly(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    let target_opt: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+    let resolved = match resolve_target_arg(ctx, target_opt) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, e) },
+    }
+    let target_id = resolved.0
+    let target_lower = resolved.1
+    let target_display = resolved.2
+    let next = !is_fly(ctx, target_lower)
+    set_fly(mut ctx, target_lower, next)
+    let state_word = if next { "enabled" } else { "disabled" }
+    let self_lower = norm_key(ctx.actor_name)
+    if target_lower != self_lower {
+        ctx.emit_message(target_id, "[Basics] Flight $state_word.")
+        return reply_cancel(mut ctx, "[Basics] Flight $state_word for $target_display.")
+    }
+    reply_cancel(mut ctx, "[Basics] Flight $state_word.")
+}
+
+priv fn cmd_god(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    let target_opt: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+    let resolved = match resolve_target_arg(ctx, target_opt) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, e) },
+    }
+    let target_id = resolved.0
+    let target_lower = resolved.1
+    let target_display = resolved.2
+    let next = !is_god(ctx, target_lower)
+    set_god(mut ctx, target_lower, next)
+    let state_word = if next { "enabled" } else { "disabled" }
+    let self_lower = norm_key(ctx.actor_name)
+    if target_lower != self_lower {
+        ctx.emit_message(target_id, "[Basics] God mode $state_word.")
+        return reply_cancel(mut ctx, "[Basics] God mode $state_word for $target_display.")
+    }
+    reply_cancel(mut ctx, "[Basics] God mode $state_word.")
+}
+
+// ---------------------------------------------------------------------------
+// Kits
+// ---------------------------------------------------------------------------
+
+priv fn cmd_kits(mut ctx: xb_api.HotPluginContext) -> i32 {
+    reply_cancel(mut ctx, "[Basics] Available kits: starter")
+}
+
+priv fn cmd_kit(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() < 2u64 {
+        return cmd_kits(mut ctx)
+    }
+    let kit_lower = norm_key(toks[1])
+    if kit_lower != "starter" {
+        return reply_cancel(mut ctx, "[Basics] Unknown kit '$kit_lower'. Available: starter")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    let cooldown = DEFAULT_KIT_STARTER_COOLDOWN_TICKS
+    if !is_op(ctx) {
+        if get_kit_last_tick(ctx, actor_lower, kit_lower) is .Some(last_tick) {
+            if ctx.tick >= last_tick && (ctx.tick - last_tick) < cooldown {
+                let left = cooldown - (ctx.tick - last_tick)
+                let secs = (left + 19u64) / 20u64
+                return reply_cancel(mut ctx, "[Basics] Kit 'starter' is on cooldown (${secs}s remaining).")
+            }
+        }
+    }
+    set_kit_last_tick(mut ctx, actor_lower, kit_lower, ctx.tick)
+    ctx.emit_give_item(ctx.actor_id, "minecraft:stone_sword", 1u8)
+    ctx.emit_give_item(ctx.actor_id, "minecraft:stone_pickaxe", 1u8)
+    ctx.emit_give_item(ctx.actor_id, "minecraft:bread", 16u8)
+    reply_cancel(mut ctx, "[Basics] Received kit 'starter'.")
+}
+
+// ---------------------------------------------------------------------------
+// Economy (fixed-point integer cents, overflow-safe)
+// ---------------------------------------------------------------------------
+
+priv fn cmd_balance(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() >= 2u64 {
+        let target_raw = toks[1]
+        let target_lower = norm_key(target_raw)
+        let bal = get_balance(ctx, target_lower)
+        let display = resolve_display_name(ctx, target_lower)
+        return reply_cancel(mut ctx, "[Basics] $display's balance: ${format_cents(bal)}")
+    }
+    let actor_lower = norm_key(ctx.actor_name)
+    ensure_player_account(mut ctx, actor_lower, ctx.actor_name, true)
+    let bal = get_balance(ctx, actor_lower)
+    reply_cancel(mut ctx, "[Basics] Balance: ${format_cents(bal)}")
+}
+
+priv fn cmd_pay(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() < 3u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /pay <player> <amount>")
+    }
+    let sender_lower = norm_key(ctx.actor_name)
+    let target_raw = toks[1]
+    let target_lower = norm_key(target_raw)
+    if target_lower.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] Invalid player name.")
+    }
+    if target_lower == sender_lower {
+        return reply_cancel(mut ctx, "[Basics] You cannot pay yourself.")
+    }
+    let amount = match parse_amount_cents(toks[2]) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, "[Basics] $e") },
+    }
+    let min_pay = cfg_min_pay(ctx)
+    if amount <= 0i64 || amount < min_pay {
+        return reply_cancel(mut ctx, "[Basics] Minimum payment is ${format_cents(min_pay)}.")
+    }
+    ensure_player_account(mut ctx, sender_lower, ctx.actor_name, true)
+    ensure_player_account(mut ctx, target_lower, target_raw, true)
+    let sender_bal = get_balance(ctx, sender_lower)
+    let target_bal = get_balance(ctx, target_lower)
+    let max_bal = cfg_max_bal(ctx)
+    let new_sender = match checked_withdraw(sender_bal, amount) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, "[Basics] $e") },
+    }
+    let new_target = match checked_deposit(target_bal, amount, max_bal) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, "[Basics] Recipient $e") },
+    }
+    set_balance(mut ctx, sender_lower, new_sender)
+    set_balance(mut ctx, target_lower, new_target)
+    let target_display = resolve_display_name(ctx, target_lower)
+    if is_player_online(ctx, target_lower) {
+        if resolve_player_id(ctx, target_lower) is .Some(tid) {
+            ctx.emit_message(tid, "[Basics] Received ${format_cents(amount)} from ${ctx.actor_name}.")
+        }
+    }
+    reply_cancel(mut ctx, "[Basics] Paid ${format_cents(amount)} to $target_display. New balance: ${format_cents(new_sender)}.")
+}
+
+priv fn cmd_baltop(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    let players = all_players(ctx)
+    if players.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] No economy accounts yet.")
+    }
+    let req_page: u64 = if toks.len() >= 2u64 {
+        let .Some(p) = parse_u64_safe(toks[1]) else {
+            return reply_cancel(mut ctx, "[Basics] Invalid page number '${toks[1]}'.")
+        }
+        if p == 0u64 { 1u64 } else { p }
+    } else {
+        1u64
+    }
+    let entries: Vec<BalEntry> = Vec.with_capacity(players.len())
+    let total_econ: i64 = 0i64
+    for i in 0u64..players.len() {
+        let lower = players[i]
+        let bal = get_balance(ctx, lower)
+        total_econ = saturating_add_pos(total_econ, bal)
+        entries.push(BalEntry {
+            lower: xb_api.own_str(lower),
+            name: resolve_display_name(ctx, lower),
+            balance_cents: bal,
+        })
+    }
+    let sorted = sort_bal_entries(entries.view_of())
+    let total_count = sorted.len()
+    let total_pages = ((total_count + BALTOP_PAGE_SIZE - 1u64) / BALTOP_PAGE_SIZE)
+    let page = if req_page > total_pages { total_pages } else { req_page }
+    let start = (page - 1u64) * BALTOP_PAGE_SIZE
+    let stop = if start + BALTOP_PAGE_SIZE > total_count { total_count } else { start + BALTOP_PAGE_SIZE }
+    let lines: Vec<str> = Vec.with_capacity((stop - start) + 1u64)
+    lines.push(xb_api.own_str("[Basics] Balance Top (page $page/$total_pages, total ${format_cents(total_econ)}):"))
+    for i in start..stop {
+        lines.push(xb_api.own_str("#${i + 1u64} ${sorted[i].name}: ${format_cents(sorted[i].balance_cents)}"))
+    }
+    reply_cancel(mut ctx, std.text.join(lines, "\n"))
+}
+
+priv fn cmd_eco(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if !is_op(ctx) {
+        return deny_op(mut ctx)
+    }
+    if toks.len() < 3u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /eco <give|take|set|reset> <player> [amount]")
+    }
+    let sub = norm_key(toks[1])
+    let target_raw = toks[2]
+    let target_lower = norm_key(target_raw)
+    if target_lower.is_empty() {
+        return reply_cancel(mut ctx, "[Basics] Invalid player name.")
+    }
+    ensure_player_account(mut ctx, target_lower, target_raw, true)
+    let display = resolve_display_name(ctx, target_lower)
+    let cur = get_balance(ctx, target_lower)
+    let max_bal = cfg_max_bal(ctx)
+    if sub == "reset" {
+        let start_bal = cfg_starting_bal(ctx)
+        set_balance(mut ctx, target_lower, start_bal)
+        return reply_cancel(mut ctx, "[Basics] Reset $display's balance to ${format_cents(start_bal)}.")
+    }
+    if toks.len() < 4u64 {
+        return reply_cancel(mut ctx, "[Basics] Usage: /eco $sub <player> <amount>")
+    }
+    let amount = match parse_amount_cents(toks[3]) {
+        .Ok(v) => v,
+        .Err(e) => { return reply_cancel(mut ctx, "[Basics] $e") },
+    }
+    if sub == "give" {
+        let next = match checked_deposit(cur, amount, max_bal) {
+            .Ok(v) => v,
+            .Err(e) => { return reply_cancel(mut ctx, "[Basics] $e") },
+        }
+        set_balance(mut ctx, target_lower, next)
+        return reply_cancel(mut ctx, "[Basics] Gave ${format_cents(amount)} to $display. Balance: ${format_cents(next)}.")
+    }
+    if sub == "take" {
+        let next = match checked_withdraw(cur, amount) {
+            .Ok(v) => v,
+            .Err(e) => { return reply_cancel(mut ctx, "[Basics] $e") },
+        }
+        set_balance(mut ctx, target_lower, next)
+        return reply_cancel(mut ctx, "[Basics] Took ${format_cents(amount)} from $display. Balance: ${format_cents(next)}.")
+    }
+    if sub == "set" {
+        let next = match checked_set_balance(amount, max_bal) {
+            .Ok(v) => v,
+            .Err(e) => { return reply_cancel(mut ctx, "[Basics] $e") },
+        }
+        set_balance(mut ctx, target_lower, next)
+        return reply_cancel(mut ctx, "[Basics] Set $display's balance to ${format_cents(next)}.")
+    }
+    reply_cancel(mut ctx, "[Basics] Usage: /eco <give|take|set|reset> <player> [amount]")
+}
+
+// ---------------------------------------------------------------------------
+// Admin
+// ---------------------------------------------------------------------------
+
+priv fn cmd_basics(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    let sub = if toks.len() >= 2u64 { norm_key(toks[1]) } else { "status" }
+    if sub == "reload" {
+        if !is_op(ctx) {
+            return deny_op(mut ctx)
+        }
+        load_from_persisted(mut ctx)
+        seed_defaults(mut ctx)
+        let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+        return reply_cancel(
+            mut ctx,
+            "[Basics] Reloaded v$PLUGIN_VERSION (players=${player_count(ctx)}, warps=${list_warps(ctx).len()}, pending_tpa=${pending_tpa_count(ctx)}, reloads=$reloads).",
+        )
+    }
+    if sub == "status" || sub.is_empty() {
+        let reloads = ctx.counters.lookup(KEY_RELOADS) ?? 0i64
+        let has_spawn = get_spawn(ctx).is_some()
+        return reply_cancel(
+            mut ctx,
+            "[Basics] v$PLUGIN_VERSION spawn=$has_spawn players=${player_count(ctx)} warps=${list_warps(ctx).len()} pending_tpa=${pending_tpa_count(ctx)} reloads=$reloads",
+        )
+    }
+    reply_cancel(mut ctx, "[Basics] Usage: /basics [status|reload]")
+}
+
+// ---------------------------------------------------------------------------
+// Root command dispatcher
+// ---------------------------------------------------------------------------
+
+/// Dispatches all `xb_basics` commands; returns `HOT_RET_ALLOW` for unrelated commands.
+pub fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let trimmed = ctx.text_arg.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let toks = split_tokens(body)
+    if toks.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let cmd = norm_key(toks[0])
+
+    // Record actor identity and position for handled commands.
+    let handled = cmd == "sethome" || cmd == "home" || cmd == "delhome" || cmd == "homes"
+        || cmd == "setwarp" || cmd == "warp" || cmd == "delwarp" || cmd == "warps"
+        || cmd == "setspawn" || cmd == "spawn"
+        || cmd == "tpa" || cmd == "tpahere" || cmd == "tpaccept" || cmd == "tpdeny" || cmd == "tpatoggle"
+        || cmd == "back" || cmd == "rtp"
+        || cmd == "msg" || cmd == "w" || cmd == "tell" || cmd == "r"
+        || cmd == "ignore" || cmd == "socialspy" || cmd == "nick" || cmd == "afk"
+        || cmd == "bc" || cmd == "broadcast"
+        || cmd == "gamemode" || cmd == "gm" || cmd == "gmc" || cmd == "gms" || cmd == "gma" || cmd == "gmsp"
+        || cmd == "heal" || cmd == "feed" || cmd == "fly" || cmd == "god"
+        || cmd == "kit" || cmd == "kits"
+        || cmd == "bal" || cmd == "balance" || cmd == "money"
+        || cmd == "pay" || cmd == "baltop" || cmd == "balancetop"
+        || cmd == "eco" || cmd == "economy"
+        || cmd == "basics"
+    if !handled {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if !ctx.actor_name.is_empty() {
+        register_player_seen(mut ctx, ctx.actor_id, ctx.actor_name, true)
+        record_last_loc(mut ctx, ctx.actor_name, actor_current_loc(ctx))
+    }
+
+    if cmd == "sethome" { return cmd_sethome(mut ctx, toks.view_of()) }
+    if cmd == "home" { return cmd_home(mut ctx, toks.view_of()) }
+    if cmd == "delhome" { return cmd_delhome(mut ctx, toks.view_of()) }
+    if cmd == "homes" { return cmd_homes(mut ctx) }
+
+    if cmd == "setwarp" { return cmd_setwarp(mut ctx, toks.view_of()) }
+    if cmd == "warp" { return cmd_warp(mut ctx, toks.view_of()) }
+    if cmd == "delwarp" { return cmd_delwarp(mut ctx, toks.view_of()) }
+    if cmd == "warps" { return cmd_warps(mut ctx) }
+
+    if cmd == "setspawn" { return cmd_setspawn(mut ctx) }
+    if cmd == "spawn" { return cmd_spawn(mut ctx) }
+
+    if cmd == "tpa" { return cmd_tpa_send(mut ctx, toks.view_of(), TPA_KIND_TO) }
+    if cmd == "tpahere" { return cmd_tpa_send(mut ctx, toks.view_of(), TPA_KIND_HERE) }
+    if cmd == "tpaccept" { return cmd_tpaccept(mut ctx) }
+    if cmd == "tpdeny" { return cmd_tpdeny(mut ctx) }
+    if cmd == "tpatoggle" { return cmd_tpatoggle(mut ctx) }
+
+    if cmd == "back" { return cmd_back(mut ctx) }
+    if cmd == "rtp" { return cmd_rtp(mut ctx) }
+
+    if cmd == "msg" || cmd == "w" || cmd == "tell" { return cmd_msg(mut ctx, toks.view_of(), body) }
+    if cmd == "r" { return cmd_reply(mut ctx, toks.view_of(), body) }
+    if cmd == "ignore" { return cmd_ignore(mut ctx, toks.view_of()) }
+    if cmd == "socialspy" { return cmd_socialspy(mut ctx) }
+    if cmd == "nick" { return cmd_nick(mut ctx, toks.view_of()) }
+    if cmd == "afk" { return cmd_afk(mut ctx) }
+    if cmd == "bc" || cmd == "broadcast" { return cmd_broadcast(mut ctx, toks.view_of(), body) }
+
+    if cmd == "gamemode" || cmd == "gm" { return cmd_gamemode(mut ctx, toks.view_of()) }
+    if cmd == "gmc" {
+        let t: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+        return apply_gamemode(mut ctx, 1u8, t)
+    }
+    if cmd == "gms" {
+        let t: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+        return apply_gamemode(mut ctx, 0u8, t)
+    }
+    if cmd == "gma" {
+        let t: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+        return apply_gamemode(mut ctx, 2u8, t)
+    }
+    if cmd == "gmsp" {
+        let t: Option<str> = if toks.len() >= 2u64 { .Some(xb_api.own_str(toks[1])) } else { .None }
+        return apply_gamemode(mut ctx, 3u8, t)
+    }
+    if cmd == "heal" { return cmd_heal(mut ctx, toks.view_of()) }
+    if cmd == "feed" { return cmd_feed(mut ctx, toks.view_of()) }
+    if cmd == "fly" { return cmd_fly(mut ctx, toks.view_of()) }
+    if cmd == "god" { return cmd_god(mut ctx, toks.view_of()) }
+
+    if cmd == "kit" { return cmd_kit(mut ctx, toks.view_of()) }
+    if cmd == "kits" { return cmd_kits(mut ctx) }
+
+    if cmd == "bal" || cmd == "balance" || cmd == "money" { return cmd_balance(mut ctx, toks.view_of()) }
+    if cmd == "pay" { return cmd_pay(mut ctx, toks.view_of()) }
+    if cmd == "baltop" || cmd == "balancetop" { return cmd_baltop(mut ctx, toks.view_of()) }
+    if cmd == "eco" || cmd == "economy" { return cmd_eco(mut ctx, toks.view_of()) }
+
+    if cmd == "basics" { return cmd_basics(mut ctx, toks.view_of()) }
+
+    xb_api.HOT_RET_ALLOW
+}

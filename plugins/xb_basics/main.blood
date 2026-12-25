@@ -1,0 +1,102 @@
+/// Tier-B hot-reloadable server essentials plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Provides homes, warps, spawn, TPA, back/RTP, private messaging/social tools,
+/// player utilities, starter kit, and overflow-safe fixed-point cents economy.
+/// Every string stored in `HotPluginContext` is heap-copied with `xb_api.own_str(...)`.
+namespace xb_basics
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+/// Pure, deterministic event dispatcher shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    // Zero-alloc fast path on idle ticks and ticks before earliest pending TPA expiry.
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        let next_exp = ctx.arena_ticks_left
+        if next_exp == 0u64 || ctx.tick < next_exp {
+            return xb_api.HOT_RET_ALLOW
+        }
+        expire_due_tpa_requests(mut ctx, ctx.tick)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        seed_defaults(mut ctx)
+        load_from_persisted(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        seed_defaults(mut ctx)
+        refresh_next_tpa_expiry(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        register_player_seen(mut ctx, ctx.actor_id, ctx.actor_name, true)
+        record_last_loc(mut ctx, ctx.actor_name, actor_current_loc(ctx))
+        ensure_player_account(mut ctx, norm_key(ctx.actor_name), ctx.actor_name, true)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        let lower = norm_key(ctx.actor_name)
+        mark_player_offline(mut ctx, ctx.actor_name)
+        if !lower.is_empty() {
+            clear_tpa_for_player(mut ctx, lower)
+            set_afk(mut ctx, lower, false)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        let lower = norm_key(ctx.actor_name)
+        if !lower.is_empty() {
+            set_back(mut ctx, lower, actor_current_loc(ctx))
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+        let lower = norm_key(ctx.actor_name)
+        if !lower.is_empty() && is_god(ctx, lower) {
+            ctx.cancel_event = true
+            ctx.cancel_reason = xb_api.own_str("god_mode")
+            return xb_api.HOT_RET_CANCEL
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

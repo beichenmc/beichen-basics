@@ -1,0 +1,1459 @@
+/// State storage, serialization, fixed-point economy math, RTP coordinate math,
+/// and persistence helpers for `xb_basics` (`caps: []`).
+///
+/// All live state resides in `HotPluginContext` maps/lists/counters/flags so it
+/// survives `/xreload` verbatim. Every string stored into `ctx.*` is copied onto
+/// the host heap with `xb_api.own_str(...)` so unloading an old `.so` never leaves
+/// dangling pointers into `.rodata`.
+namespace xb_basics
+
+pub const PLUGIN_VERSION: str = "1.0.0-alpha.1"
+
+// Default configuration values.
+pub const DEFAULT_MAX_HOMES: i64 = 3i64
+pub const DEFAULT_STARTING_BAL_CENTS: i64 = 10000i64
+pub const DEFAULT_MAX_BAL_CENTS: i64 = 100000000000000i64
+pub const DEFAULT_MIN_PAY_CENTS: i64 = 1i64
+pub const DEFAULT_TPA_EXPIRY_TICKS: u64 = 1200u64
+pub const DEFAULT_RTP_COOLDOWN_TICKS: u64 = 6000u64
+pub const DEFAULT_RTP_MIN_RADIUS: i64 = 100i64
+pub const DEFAULT_RTP_MAX_RADIUS: i64 = 2500i64
+pub const DEFAULT_KIT_STARTER_COOLDOWN_TICKS: u64 = 1728000u64
+pub const DEFAULT_MAX_NICK_LEN: u64 = 24u64
+pub const DEFAULT_MAX_LOC_NAME_LEN: u64 = 32u64
+pub const BALTOP_PAGE_SIZE: u64 = 10u64
+pub const RTP_SAFE_Y: f64 = 72.0
+pub const RTP_MAX_ATTEMPTS: u64 = 16u64
+
+// TPA request direction discriminants.
+pub const TPA_KIND_TO: u8 = 0u8
+pub const TPA_KIND_HERE: u8 = 1u8
+
+// Runtime keys in `HotPluginContext`.
+pub const KEY_VERSION: str = "basics:version"
+pub const KEY_RELOADS: str = "basics:reloads"
+pub const KEY_SPAWN: str = "basics:spawn"
+pub const KEY_PLAYERS: str = "basics:players"
+pub const KEY_WARPS: str = "basics:warps"
+pub const KEY_TPA_TARGETS: str = "basics:tpa_targets"
+pub const KEY_SPIES: str = "basics:spies"
+pub const KEY_AFK_LIST: str = "basics:afk_list"
+
+pub const KEY_CFG_MAX_HOMES: str = "basics:cfg:max_homes"
+pub const KEY_CFG_STARTING_BAL: str = "basics:cfg:starting_bal"
+pub const KEY_CFG_MAX_BAL: str = "basics:cfg:max_bal"
+pub const KEY_CFG_MIN_PAY: str = "basics:cfg:min_pay"
+pub const KEY_CFG_TPA_EXPIRY: str = "basics:cfg:tpa_expiry"
+pub const KEY_CFG_RTP_COOLDOWN: str = "basics:cfg:rtp_cooldown"
+pub const KEY_CFG_RTP_MIN_R: str = "basics:cfg:rtp_min_r"
+pub const KEY_CFG_RTP_MAX_R: str = "basics:cfg:rtp_max_r"
+
+// Host-persisted keys in `ctx.persisted_data`.
+pub const PKEY_CFG_MAX_HOMES: str = "cfg:max_homes"
+pub const PKEY_CFG_STARTING_BAL: str = "cfg:starting_bal"
+pub const PKEY_CFG_MAX_BAL: str = "cfg:max_bal"
+pub const PKEY_CFG_MIN_PAY: str = "cfg:min_pay"
+pub const PKEY_CFG_TPA_EXPIRY: str = "cfg:tpa_expiry_ticks"
+pub const PKEY_CFG_RTP_COOLDOWN: str = "cfg:rtp_cooldown_ticks"
+pub const PKEY_CFG_RTP_MIN_R: str = "cfg:rtp_min_radius"
+pub const PKEY_CFG_RTP_MAX_R: str = "cfg:rtp_max_radius"
+pub const PKEY_SPAWN: str = "spawn"
+
+// Max safe `i64` before multiplying by 100.
+priv const MAX_WHOLE_FOR_CENTS: i64 = 92233720368547758i64
+
+/// World + coordinates + orientation record.
+@derive(Show)
+pub struct SavedLoc {
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// Active teleport request awaiting acceptance, denial, or expiry.
+@derive(Show)
+pub struct TpaReq {
+    pub requester_id: u64,
+    pub requester_lower: str,
+    pub requester_name: str,
+    pub kind: u8,
+    pub expires_tick: u64,
+    pub req_world: str,
+    pub req_x: f64,
+    pub req_y: f64,
+    pub req_z: f64,
+}
+
+/// Economy leaderboard row.
+@derive(Eq, Show)
+pub struct BalEntry {
+    pub lower: str,
+    pub name: str,
+    pub balance_cents: i64,
+}
+
+// ---------------------------------------------------------------------------
+// String, parsing, and token helpers
+// ---------------------------------------------------------------------------
+
+/// ASCII-lowercases `s` while leaving non-ASCII bytes unchanged.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Normalizes a player or resource key to trimmed ASCII lowercase.
+pub fn norm_key(s: str) -> str {
+    to_ascii_lower(s.trim())
+}
+
+/// Validates a home or warp name: ASCII `[A-Za-z0-9_-]`, length `1..=32`.
+pub fn is_valid_loc_name(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > DEFAULT_MAX_LOC_NAME_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let ch = raw.byte(i)
+        let is_lower = ch >= 97u8 && ch <= 122u8
+        let is_upper = ch >= 65u8 && ch <= 90u8
+        let is_digit = ch >= 48u8 && ch <= 57u8
+        let is_sym = ch == 95u8 || ch == 45u8
+        if !is_lower && !is_upper && !is_digit && !is_sym {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a nickname: printable ASCII without whitespace, length `1..=24`.
+pub fn is_valid_nick(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > DEFAULT_MAX_NICK_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let ch = raw.byte(i)
+        if ch <= 32u8 || ch >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits `s` on ASCII spaces and tabs into owned tokens.
+pub fn split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = s.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+            i += 1u64
+        }
+        if i >= len {
+            break
+        }
+        let start = i
+        while i < len && s.byte(i) != 32u8 && s.byte(i) != 9u8 {
+            i += 1u64
+        }
+        out.push(xb_api.own_str(s[start..i]))
+    }
+    out
+}
+
+/// Returns the raw text tail after the first `skip_tokens` whitespace-delimited tokens.
+pub fn tail_after_tokens(s: str, skip_tokens: u64) -> str {
+    let len = s.len()
+    let i: u64 = 0u64
+    let seen: u64 = 0u64
+    while i < len && seen < skip_tokens {
+        while i < len && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+            i += 1u64
+        }
+        if i >= len {
+            return xb_api.own_str("")
+        }
+        while i < len && s.byte(i) != 32u8 && s.byte(i) != 9u8 {
+            i += 1u64
+        }
+        seen += 1u64
+    }
+    while i < len && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i >= len {
+        return xb_api.own_str("")
+    }
+    xb_api.own_str(s[i..len])
+}
+
+/// Parses a `u64` safely, returning `.None` on malformed input or overflow.
+pub fn parse_u64_safe(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses an `i64` safely, returning `.None` on malformed input or overflow.
+pub fn parse_i64_safe(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses an `f64` safely, returning `.None` on malformed input.
+pub fn parse_f64_safe(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Returns `true` if `a` sorts lexicographically before `b` by ASCII byte order.
+pub fn str_lt(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    for i in 0u64..lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return true
+        }
+        if ba > bb {
+            return false
+        }
+    }
+    na < nb
+}
+
+// ---------------------------------------------------------------------------
+// SavedLoc encoding / decoding (`|` separator preserves world namespaces)
+// ---------------------------------------------------------------------------
+
+/// Encodes a `SavedLoc` as `world|x|y|z|yaw|pitch`.
+pub fn encode_loc(loc: SavedLoc) -> str {
+    let w = if loc.world.is_empty() { "world" } else { loc.world }
+    xb_api.own_str("$w|${loc.x}|${loc.y}|${loc.z}|${loc.yaw.to_f64()}|${loc.pitch.to_f64()}")
+}
+
+/// Decodes a `SavedLoc` previously written by `encode_loc`.
+pub fn decode_loc(raw: str) -> Option<SavedLoc> {
+    let parts = raw.split("|")
+    if parts.len() != 6u64 {
+        return .None
+    }
+    let world = if parts[0].trim().is_empty() {
+        xb_api.own_str("world")
+    } else {
+        xb_api.own_str(parts[0].trim())
+    }
+    let .Some(x) = parse_f64_safe(parts[1]) else { return .None }
+    let .Some(y) = parse_f64_safe(parts[2]) else { return .None }
+    let .Some(z) = parse_f64_safe(parts[3]) else { return .None }
+    let .Some(yaw_d) = parse_f64_safe(parts[4]) else { return .None }
+    let .Some(pitch_d) = parse_f64_safe(parts[5]) else { return .None }
+    .Some(SavedLoc {
+        world,
+        x,
+        y,
+        z,
+        yaw: yaw_d.to_f32(),
+        pitch: pitch_d.to_f32(),
+    })
+}
+
+/// Captures the actor's current world location from `ctx`.
+pub fn actor_current_loc(ctx: xb_api.HotPluginContext) -> SavedLoc {
+    let w = if ctx.world_name.is_empty() {
+        xb_api.own_str("world")
+    } else {
+        xb_api.own_str(ctx.world_name)
+    }
+    SavedLoc {
+        world: w,
+        x: ctx.pos_x,
+        y: ctx.pos_y,
+        z: ctx.pos_z,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-point integer cents economy math (overflow-safe)
+// ---------------------------------------------------------------------------
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a decimal currency amount (e.g. `"10"`, `"10.5"`, `"0.01"`, `"$1,234.56"`)
+/// into exact fixed-point cents (`100` = `$1.00`), rejecting negative, malformed,
+/// >2-decimal, and overflowing inputs.
+pub fn parse_amount_cents(raw: str) -> Result<i64, str> {
+    let t0 = raw.trim()
+    let t1 = if t0.starts_with("$") {
+        t0[1u64..t0.len()].clone()
+    } else {
+        t0
+    }
+    // Strip grouping commas.
+    let buf = std.bytes.Bytes.with_capacity(t1.len())
+    for i in 0u64..t1.len() {
+        let ch = t1.byte(i)
+        if ch != 44u8 {
+            buf.push_byte(ch)
+        }
+    }
+    let cleaned = buf.into_str_lossy()
+    if cleaned.is_empty() {
+        return .Err(xb_api.own_str("Amount cannot be empty."))
+    }
+    if cleaned.starts_with("-") {
+        return .Err(xb_api.own_str("Amount must be non-negative."))
+    }
+    let body = if cleaned.starts_with("+") {
+        cleaned[1u64..cleaned.len()].clone()
+    } else {
+        cleaned
+    }
+    if body.is_empty() {
+        return .Err(xb_api.own_str("Invalid decimal amount."))
+    }
+    let parts = body.split(".")
+    if parts.len() > 2u64 {
+        return .Err(xb_api.own_str("Invalid decimal amount."))
+    }
+    let whole_str = parts[0]
+    let has_dot = parts.len() == 2u64
+    let frac_str = if has_dot { parts[1] } else { "" }
+    if whole_str.is_empty() && (!has_dot || frac_str.is_empty()) {
+        return .Err(xb_api.own_str("Invalid decimal amount."))
+    }
+    if !whole_str.is_empty() && !is_all_ascii_digits(whole_str) {
+        return .Err(xb_api.own_str("Amount contains non-numeric characters."))
+    }
+    let whole: i64 = if whole_str.is_empty() {
+        0i64
+    } else {
+        let .Some(w) = parse_i64_safe(whole_str) else {
+            return .Err(xb_api.own_str("Amount is too large."))
+        }
+        w
+    }
+    let frac: i64 = if !has_dot || frac_str.is_empty() {
+        0i64
+    } else {
+        if !is_all_ascii_digits(frac_str) {
+            return .Err(xb_api.own_str("Amount contains non-numeric characters."))
+        }
+        if frac_str.len() > 2u64 {
+            return .Err(xb_api.own_str("Amount supports at most 2 decimal places."))
+        }
+        let .Some(f) = parse_i64_safe(frac_str) else {
+            return .Err(xb_api.own_str("Invalid fractional digits."))
+        }
+        if frac_str.len() == 1u64 { f * 10i64 } else { f }
+    }
+    if whole > MAX_WHOLE_FOR_CENTS {
+        return .Err(xb_api.own_str("Amount overflows supported range."))
+    }
+    let whole_cents = whole * 100i64
+    if frac > std.i64.MAX - whole_cents {
+        return .Err(xb_api.own_str("Amount overflows supported range."))
+    }
+    .Ok(whole_cents + frac)
+}
+
+/// Formats fixed-point cents as `$1,234.56` (handles negative values and `i64::MIN`).
+pub fn format_cents(cents: i64) -> str {
+    let neg = cents < 0i64
+    let abs_u: u64 = if neg {
+        // Avoid signed negation overflow on `i64::MIN`.
+        0u64.wrapping_sub(cents.cast_unsigned())
+    } else {
+        cents.cast_unsigned()
+    }
+    let whole = abs_u / 100u64
+    let frac = abs_u % 100u64
+    let whole_str = "$whole"
+    let wlen = whole_str.len()
+    let rev = std.bytes.Bytes.with_capacity(wlen + (wlen / 3u64))
+    let count: u64 = 0u64
+    for i in 0u64..wlen {
+        let idx = wlen - 1u64 - i
+        if count > 0u64 && (count % 3u64) == 0u64 {
+            rev.push_byte(44u8)
+        }
+        rev.push_byte(whole_str.byte(idx))
+        count += 1u64
+    }
+    let rev_s = rev.into_str_lossy()
+    let rlen = rev_s.len()
+    let out = std.bytes.Bytes.with_capacity(rlen + 5u64)
+    if neg {
+        out.push_byte(45u8)
+    }
+    out.push_byte(36u8)
+    for i in 0u64..rlen {
+        out.push_byte(rev_s.byte(rlen - 1u64 - i))
+    }
+    out.push_byte(46u8)
+    if frac < 10u64 {
+        out.push_byte(48u8)
+    }
+    out.push_u64(frac)
+    out.into_str_lossy()
+}
+
+/// Overflow-safe deposit capped by `max_bal`.
+pub fn checked_deposit(balance: i64, amount: i64, max_bal: i64) -> Result<i64, str> {
+    if amount < 0i64 {
+        return .Err(xb_api.own_str("Deposit amount must be non-negative."))
+    }
+    if balance < 0i64 {
+        return .Err(xb_api.own_str("Account balance is invalid."))
+    }
+    if amount > std.i64.MAX - balance {
+        return .Err(xb_api.own_str("Balance overflow."))
+    }
+    let next = balance + amount
+    if next > max_bal {
+        return .Err(xb_api.own_str("Balance would exceed maximum (${format_cents(max_bal)})."))
+    }
+    .Ok(next)
+}
+
+/// Overflow-safe withdrawal that rejects negative results.
+pub fn checked_withdraw(balance: i64, amount: i64) -> Result<i64, str> {
+    if amount < 0i64 {
+        return .Err(xb_api.own_str("Withdrawal amount must be non-negative."))
+    }
+    if balance < amount {
+        return .Err(xb_api.own_str("Insufficient funds."))
+    }
+    .Ok(balance - amount)
+}
+
+/// Bounds-checked balance assignment within `[0, max_bal]`.
+pub fn checked_set_balance(amount: i64, max_bal: i64) -> Result<i64, str> {
+    if amount < 0i64 {
+        return .Err(xb_api.own_str("Balance cannot be negative."))
+    }
+    if amount > max_bal {
+        return .Err(xb_api.own_str("Balance exceeds maximum (${format_cents(max_bal)})."))
+    }
+    .Ok(amount)
+}
+
+/// Saturating addition for non-negative economy totals.
+pub fn saturating_add_pos(acc: i64, val: i64) -> i64 {
+    if val <= 0i64 {
+        return acc
+    }
+    if val > std.i64.MAX - acc {
+        return std.i64.MAX
+    }
+    acc + val
+}
+
+/// Deterministically sorts balance entries descending by balance, then ascending by lowercase name.
+pub fn sort_bal_entries(entries: [BalEntry]) -> Vec<BalEntry> {
+    let n = entries.len()
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        used.push(false)
+    }
+    let out: Vec<BalEntry> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let best_idx: u64 = n
+        for i in 0u64..n {
+            if used[i] {
+                continue
+            }
+            if best_idx == n {
+                best_idx = i
+            } else {
+                let cand_bal = entries[i].balance_cents
+                let best_bal = entries[best_idx].balance_cents
+                let better = if cand_bal > best_bal {
+                    true
+                } else if cand_bal == best_bal {
+                    str_lt(entries[i].lower, entries[best_idx].lower)
+                } else {
+                    false
+                }
+                if better {
+                    best_idx = i
+                }
+            }
+        }
+        if best_idx == n {
+            break
+        }
+        used[best_idx] = true
+        out.push(BalEntry {
+            lower: xb_api.own_str(entries[best_idx].lower),
+            name: xb_api.own_str(entries[best_idx].name),
+            balance_cents: entries[best_idx].balance_cents,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic bounded RTP coordinate generator (wrapping hash)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn mix_u64(x: u64) -> u64 {
+    let z1 = x + 0x9e3779b97f4a7c15u64
+    let z2 = (z1 ^ (z1 >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z3 = (z2 ^ (z2 >> 27u64)) * 0x94d049bb133111ebu64
+    z3 ^ (z3 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn hash_player_key(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+/// Computes a deterministic bounded coordinate pair `(x, z)` where `min_r <= max(|x|, |z|) <= max_r`.
+/// Guarantees Chebyshev distance from origin lies strictly within `[min_r, max_r]`.
+pub fn compute_rtp_coords(actor_lower: str, tick: u64, min_r: i64, max_r: i64) -> (i64, i64) {
+    let max_world: i64 = 29999984i64
+    let lo0 = if min_r < 0i64 { 0i64 } else { min_r }
+    let lo = if lo0 > max_world { max_world } else { lo0 }
+    let hi0 = if max_r < lo { lo } else { max_r }
+    let hi = if hi0 > max_world { max_world } else { hi0 }
+    let span = (hi - lo + 1i64).cast_unsigned()
+    let base = mix_u64(hash_player_key(actor_lower) ^ mix_u64(tick))
+    for attempt in 0u64..RTP_MAX_ATTEMPTS {
+        let h1 = mix_u64(base ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64).wrapping_add(1u64)))
+        let h2 = mix_u64(h1 ^ 0xd1b54a32d192ed03u64)
+        let major = lo + (h1 % span).cast_signed()
+        let minor_span = (major * 2i64 + 1i64).cast_unsigned()
+        let minor = (h2 % minor_span).cast_signed() - major
+        let sign_major: i64 = if ((h1 >> 63u64) & 1u64) == 0u64 { 1i64 } else { -1i64 }
+        let signed_major = major * sign_major
+        if ((h2 >> 63u64) & 1u64) == 0u64 {
+            return (signed_major, minor)
+        }
+        return (minor, signed_major)
+    }
+    (lo, 0i64)
+}
+
+// ---------------------------------------------------------------------------
+// Key builders & index list helpers
+// ---------------------------------------------------------------------------
+
+priv fn key_home(player_lower: str, home_lower: str) -> str {
+    "basics:home:$player_lower:$home_lower"
+}
+
+priv fn key_homes_list(player_lower: str) -> str {
+    "basics:homes:$player_lower"
+}
+
+priv fn pkey_home(player_lower: str, home_lower: str) -> str {
+    "home:$player_lower:$home_lower"
+}
+
+priv fn key_warp(warp_lower: str) -> str {
+    "basics:warp:$warp_lower"
+}
+
+priv fn pkey_warp(warp_lower: str) -> str {
+    "warp:$warp_lower"
+}
+
+priv fn key_back(player_lower: str) -> str {
+    "basics:back:$player_lower"
+}
+
+priv fn pkey_back(player_lower: str) -> str {
+    "back:$player_lower"
+}
+
+priv fn key_pid(player_lower: str) -> str {
+    "basics:pid:$player_lower"
+}
+
+priv fn key_pname(player_lower: str) -> str {
+    "basics:pname:$player_lower"
+}
+
+priv fn pkey_pname(player_lower: str) -> str {
+    "pname:$player_lower"
+}
+
+priv fn key_online(player_lower: str) -> str {
+    "basics:online:$player_lower"
+}
+
+priv fn key_last_loc(player_lower: str) -> str {
+    "basics:lastloc:$player_lower"
+}
+
+priv fn key_tpa(target_lower: str) -> str {
+    "basics:tpa:$target_lower"
+}
+
+priv fn key_tpa_toggle(player_lower: str) -> str {
+    "basics:tpatoggle:$player_lower"
+}
+
+priv fn pkey_tpa_toggle(player_lower: str) -> str {
+    "flag:tpatoggle:$player_lower"
+}
+
+priv fn key_reply_partner(player_lower: str) -> str {
+    "basics:reply:$player_lower"
+}
+
+priv fn key_ignores(player_lower: str) -> str {
+    "basics:ignores:$player_lower"
+}
+
+priv fn pkey_ignores(player_lower: str) -> str {
+    "ignore:$player_lower"
+}
+
+priv fn key_socialspy(player_lower: str) -> str {
+    "basics:socialspy:$player_lower"
+}
+
+priv fn pkey_socialspy(player_lower: str) -> str {
+    "flag:socialspy:$player_lower"
+}
+
+priv fn key_nick(player_lower: str) -> str {
+    "basics:nick:$player_lower"
+}
+
+priv fn pkey_nick(player_lower: str) -> str {
+    "nick:$player_lower"
+}
+
+priv fn key_afk(player_lower: str) -> str {
+    "basics:afk:$player_lower"
+}
+
+priv fn key_fly(player_lower: str) -> str {
+    "basics:fly:$player_lower"
+}
+
+priv fn pkey_fly(player_lower: str) -> str {
+    "flag:fly:$player_lower"
+}
+
+priv fn key_god(player_lower: str) -> str {
+    "basics:god:$player_lower"
+}
+
+priv fn pkey_god(player_lower: str) -> str {
+    "flag:god:$player_lower"
+}
+
+priv fn key_bal(player_lower: str) -> str {
+    "basics:bal:$player_lower"
+}
+
+priv fn pkey_bal(player_lower: str) -> str {
+    "bal:$player_lower"
+}
+
+priv fn key_kit_cd(player_lower: str, kit_lower: str) -> str {
+    "basics:kitcd:$player_lower:$kit_lower"
+}
+
+priv fn pkey_kit_cd(player_lower: str, kit_lower: str) -> str {
+    "kitcd:$player_lower:$kit_lower"
+}
+
+priv fn key_rtp_cd(player_lower: str) -> str {
+    "basics:rtpcd:$player_lower"
+}
+
+priv fn pkey_rtp_cd(player_lower: str) -> str {
+    "rtpcd:$player_lower"
+}
+
+priv fn list_add_unique(mut ctx: xb_api.HotPluginContext, list_key: str, item: str) {
+    let list: Vec<str> = match ctx.lists.remove(list_key) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(4),
+    }
+    if !list.contains(item) {
+        list.push(xb_api.own_str(item))
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), move list)
+}
+
+priv fn list_remove_item(mut ctx: xb_api.HotPluginContext, list_key: str, item: str) {
+    let .Some(list) = ctx.lists.remove(list_key) else { return }
+    let kept: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        if list[i] != item {
+            kept.push(xb_api.own_str(list[i]))
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(list_key), move kept)
+    }
+}
+
+priv fn list_contains_item(ctx: xb_api.HotPluginContext, list_key: str, item: str) -> bool {
+    match ctx.lists.get_view(list_key) {
+        .Some(items) => {
+            for i in 0u64..items.len() {
+                if items[i] == item {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn list_len_of(ctx: xb_api.HotPluginContext, list_key: str) -> u64 {
+    match ctx.lists.get_view(list_key) {
+        .Some(items) => items.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn list_copy_of(ctx: xb_api.HotPluginContext, list_key: str) -> Vec<str> {
+    match ctx.lists.get_view(list_key) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration accessors
+// ---------------------------------------------------------------------------
+
+pub fn seed_defaults(mut ctx: xb_api.HotPluginContext) {
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+    if !ctx.counters.contains(KEY_CFG_MAX_HOMES) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_MAX_HOMES), DEFAULT_MAX_HOMES)
+    }
+    if !ctx.counters.contains(KEY_CFG_STARTING_BAL) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_STARTING_BAL), DEFAULT_STARTING_BAL_CENTS)
+    }
+    if !ctx.counters.contains(KEY_CFG_MAX_BAL) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_MAX_BAL), DEFAULT_MAX_BAL_CENTS)
+    }
+    if !ctx.counters.contains(KEY_CFG_MIN_PAY) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_MIN_PAY), DEFAULT_MIN_PAY_CENTS)
+    }
+    if !ctx.counters.contains(KEY_CFG_TPA_EXPIRY) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_TPA_EXPIRY), DEFAULT_TPA_EXPIRY_TICKS.cast_signed())
+    }
+    if !ctx.counters.contains(KEY_CFG_RTP_COOLDOWN) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_RTP_COOLDOWN), DEFAULT_RTP_COOLDOWN_TICKS.cast_signed())
+    }
+    if !ctx.counters.contains(KEY_CFG_RTP_MIN_R) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_RTP_MIN_R), DEFAULT_RTP_MIN_RADIUS)
+    }
+    if !ctx.counters.contains(KEY_CFG_RTP_MAX_R) {
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_RTP_MAX_R), DEFAULT_RTP_MAX_RADIUS)
+    }
+}
+
+pub fn cfg_max_homes(ctx: xb_api.HotPluginContext) -> i64 {
+    let v = ctx.counters.lookup(KEY_CFG_MAX_HOMES) ?? DEFAULT_MAX_HOMES
+    if v < 0i64 { 0i64 } else { v }
+}
+
+pub fn cfg_starting_bal(ctx: xb_api.HotPluginContext) -> i64 {
+    let v = ctx.counters.lookup(KEY_CFG_STARTING_BAL) ?? DEFAULT_STARTING_BAL_CENTS
+    if v < 0i64 { 0i64 } else { v }
+}
+
+pub fn cfg_max_bal(ctx: xb_api.HotPluginContext) -> i64 {
+    let v = ctx.counters.lookup(KEY_CFG_MAX_BAL) ?? DEFAULT_MAX_BAL_CENTS
+    if v <= 0i64 { DEFAULT_MAX_BAL_CENTS } else { v }
+}
+
+pub fn cfg_min_pay(ctx: xb_api.HotPluginContext) -> i64 {
+    let v = ctx.counters.lookup(KEY_CFG_MIN_PAY) ?? DEFAULT_MIN_PAY_CENTS
+    if v < 0i64 { 0i64 } else { v }
+}
+
+pub fn cfg_tpa_expiry_ticks(ctx: xb_api.HotPluginContext) -> u64 {
+    let v = ctx.counters.lookup(KEY_CFG_TPA_EXPIRY) ?? DEFAULT_TPA_EXPIRY_TICKS.cast_signed()
+    if v <= 0i64 { DEFAULT_TPA_EXPIRY_TICKS } else { v.cast_unsigned() }
+}
+
+pub fn cfg_rtp_cooldown_ticks(ctx: xb_api.HotPluginContext) -> u64 {
+    let v = ctx.counters.lookup(KEY_CFG_RTP_COOLDOWN) ?? DEFAULT_RTP_COOLDOWN_TICKS.cast_signed()
+    if v < 0i64 { 0u64 } else { v.cast_unsigned() }
+}
+
+pub fn cfg_rtp_min_radius(ctx: xb_api.HotPluginContext) -> i64 {
+    let v = ctx.counters.lookup(KEY_CFG_RTP_MIN_R) ?? DEFAULT_RTP_MIN_RADIUS
+    if v < 0i64 { 0i64 } else { v }
+}
+
+pub fn cfg_rtp_max_radius(ctx: xb_api.HotPluginContext) -> i64 {
+    let lo = cfg_rtp_min_radius(ctx)
+    let v = ctx.counters.lookup(KEY_CFG_RTP_MAX_R) ?? DEFAULT_RTP_MAX_RADIUS
+    if v < lo { lo } else { v }
+}
+
+// ---------------------------------------------------------------------------
+// Player identity & online tracking
+// ---------------------------------------------------------------------------
+
+pub fn register_player_seen(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    actor_name: str,
+    mark_online: bool,
+) {
+    let lower = norm_key(actor_name)
+    if lower.is_empty() {
+        return
+    }
+    let display = xb_api.own_str(actor_name.trim())
+    ctx.kv.insert(xb_api.own_str(key_pname(lower)), xb_api.own_str(display))
+    if actor_id > 0u64 {
+        ctx.kv.insert(xb_api.own_str(key_pid(lower)), xb_api.own_str("$actor_id"))
+    }
+    if mark_online {
+        ctx.flags.insert(xb_api.own_str(key_online(lower)), true)
+    }
+    list_add_unique(mut ctx, KEY_PLAYERS, lower)
+}
+
+pub fn mark_player_offline(mut ctx: xb_api.HotPluginContext, actor_name: str) {
+    let lower = norm_key(actor_name)
+    if lower.is_empty() {
+        return
+    }
+    ctx.flags.insert(xb_api.own_str(key_online(lower)), false)
+}
+
+pub fn record_last_loc(mut ctx: xb_api.HotPluginContext, actor_name: str, loc: SavedLoc) {
+    let lower = norm_key(actor_name)
+    if lower.is_empty() {
+        return
+    }
+    ctx.kv.insert(xb_api.own_str(key_last_loc(lower)), xb_api.own_str(encode_loc(loc)))
+}
+
+pub fn get_last_loc(ctx: xb_api.HotPluginContext, player_lower: str) -> Option<SavedLoc> {
+    let raw = ctx.kv.lookup(key_last_loc(player_lower)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_loc(raw)
+}
+
+pub fn resolve_display_name(ctx: xb_api.HotPluginContext, player_lower: str) -> str {
+    let raw = ctx.kv.lookup(key_pname(player_lower)) ?? ""
+    if raw.is_empty() {
+        xb_api.own_str(player_lower)
+    } else {
+        xb_api.own_str(raw)
+    }
+}
+
+pub fn resolve_shown_name(ctx: xb_api.HotPluginContext, player_lower: str) -> str {
+    let nick = get_nick(ctx, player_lower) ?? ""
+    if !nick.is_empty() {
+        return xb_api.own_str(nick)
+    }
+    resolve_display_name(ctx, player_lower)
+}
+
+pub fn resolve_player_id(ctx: xb_api.HotPluginContext, player_lower: str) -> Option<u64> {
+    let raw = ctx.kv.lookup(key_pid(player_lower)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    parse_u64_safe(raw)
+}
+
+pub fn is_player_online(ctx: xb_api.HotPluginContext, player_lower: str) -> bool {
+    if ctx.flags.lookup(key_online(player_lower)) is .Some(v) {
+        return v
+    }
+    for i in 0u64..ctx.online_players.len() {
+        if norm_key(ctx.online_players[i]) == player_lower {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ensure_player_account(mut ctx: xb_api.HotPluginContext, player_lower: str, display_name: str, persist: bool) {
+    if player_lower.is_empty() {
+        return
+    }
+    if !display_name.is_empty() && !ctx.kv.contains(key_pname(player_lower)) {
+        ctx.kv.insert(xb_api.own_str(key_pname(player_lower)), xb_api.own_str(display_name))
+        if persist {
+            ctx.emit_save_plugin_data(pkey_pname(player_lower), display_name)
+        }
+    }
+    list_add_unique(mut ctx, KEY_PLAYERS, player_lower)
+    if !ctx.scores.contains(key_bal(player_lower)) {
+        let start_bal = cfg_starting_bal(ctx)
+        ctx.scores.insert(xb_api.own_str(key_bal(player_lower)), start_bal)
+        if persist {
+            ctx.emit_save_plugin_data(pkey_bal(player_lower), "$start_bal")
+        }
+    }
+}
+
+pub fn player_count(ctx: xb_api.HotPluginContext) -> u64 {
+    list_len_of(ctx, KEY_PLAYERS)
+}
+
+pub fn all_players(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    list_copy_of(ctx, KEY_PLAYERS)
+}
+
+// ---------------------------------------------------------------------------
+// Homes, Warps, Spawn, Back
+// ---------------------------------------------------------------------------
+
+pub fn get_home(ctx: xb_api.HotPluginContext, player_lower: str, home_lower: str) -> Option<SavedLoc> {
+    let raw = ctx.kv.lookup(key_home(player_lower, home_lower)) ?? ""
+    if raw.is_empty() { return .None }
+    decode_loc(raw)
+}
+
+pub fn set_home(mut ctx: xb_api.HotPluginContext, player_lower: str, home_lower: str, loc: SavedLoc) {
+    let enc = encode_loc(loc)
+    ctx.kv.insert(xb_api.own_str(key_home(player_lower, home_lower)), xb_api.own_str(enc))
+    list_add_unique(mut ctx, key_homes_list(player_lower), home_lower)
+    ctx.emit_save_plugin_data(pkey_home(player_lower, home_lower), enc)
+}
+
+pub fn delete_home(mut ctx: xb_api.HotPluginContext, player_lower: str, home_lower: str) -> bool {
+    let existed = ctx.kv.remove(key_home(player_lower, home_lower)).is_some()
+    if existed {
+        list_remove_item(mut ctx, key_homes_list(player_lower), home_lower)
+        ctx.emit_delete_plugin_data(pkey_home(player_lower, home_lower))
+    }
+    existed
+}
+
+pub fn list_homes(ctx: xb_api.HotPluginContext, player_lower: str) -> Vec<str> {
+    list_copy_of(ctx, key_homes_list(player_lower))
+}
+
+pub fn get_warp(ctx: xb_api.HotPluginContext, warp_lower: str) -> Option<SavedLoc> {
+    let raw = ctx.kv.lookup(key_warp(warp_lower)) ?? ""
+    if raw.is_empty() { return .None }
+    decode_loc(raw)
+}
+
+pub fn set_warp(mut ctx: xb_api.HotPluginContext, warp_lower: str, loc: SavedLoc) {
+    let enc = encode_loc(loc)
+    ctx.kv.insert(xb_api.own_str(key_warp(warp_lower)), xb_api.own_str(enc))
+    list_add_unique(mut ctx, KEY_WARPS, warp_lower)
+    ctx.emit_save_plugin_data(pkey_warp(warp_lower), enc)
+}
+
+pub fn delete_warp(mut ctx: xb_api.HotPluginContext, warp_lower: str) -> bool {
+    let existed = ctx.kv.remove(key_warp(warp_lower)).is_some()
+    if existed {
+        list_remove_item(mut ctx, KEY_WARPS, warp_lower)
+        ctx.emit_delete_plugin_data(pkey_warp(warp_lower))
+    }
+    existed
+}
+
+pub fn list_warps(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    list_copy_of(ctx, KEY_WARPS)
+}
+
+pub fn get_spawn(ctx: xb_api.HotPluginContext) -> Option<SavedLoc> {
+    let raw = ctx.kv.lookup(KEY_SPAWN) ?? ""
+    if raw.is_empty() { return .None }
+    decode_loc(raw)
+}
+
+pub fn set_spawn(mut ctx: xb_api.HotPluginContext, loc: SavedLoc) {
+    let enc = encode_loc(loc)
+    ctx.kv.insert(xb_api.own_str(KEY_SPAWN), xb_api.own_str(enc))
+    ctx.emit_save_plugin_data(PKEY_SPAWN, enc)
+}
+
+pub fn get_back(ctx: xb_api.HotPluginContext, player_lower: str) -> Option<SavedLoc> {
+    let raw = ctx.kv.lookup(key_back(player_lower)) ?? ""
+    if raw.is_empty() { return .None }
+    decode_loc(raw)
+}
+
+pub fn set_back(mut ctx: xb_api.HotPluginContext, player_lower: str, loc: SavedLoc) {
+    let enc = encode_loc(loc)
+    ctx.kv.insert(xb_api.own_str(key_back(player_lower)), xb_api.own_str(enc))
+    ctx.emit_save_plugin_data(pkey_back(player_lower), enc)
+}
+
+// ---------------------------------------------------------------------------
+// TPA requests + earliest-expiry cache in `ctx.arena_ticks_left`
+// ---------------------------------------------------------------------------
+
+priv fn encode_tpa(req: TpaReq) -> str {
+    let k = if req.kind == TPA_KIND_HERE { "h" } else { "t" }
+    let w = if req.req_world.is_empty() { "world" } else { req.req_world }
+    xb_api.own_str("${req.requester_id}|${req.requester_lower}|${req.requester_name}|$k|${req.expires_tick}|$w|${req.req_x}|${req.req_y}|${req.req_z}")
+}
+
+priv fn decode_tpa(raw: str) -> Option<TpaReq> {
+    let parts = raw.split("|")
+    if parts.len() != 9u64 {
+        return .None
+    }
+    let .Some(requester_id) = parse_u64_safe(parts[0]) else { return .None }
+    let .Some(expires_tick) = parse_u64_safe(parts[4]) else { return .None }
+    let .Some(req_x) = parse_f64_safe(parts[6]) else { return .None }
+    let .Some(req_y) = parse_f64_safe(parts[7]) else { return .None }
+    let .Some(req_z) = parse_f64_safe(parts[8]) else { return .None }
+    let kind = if parts[3] == "h" { TPA_KIND_HERE } else { TPA_KIND_TO }
+    .Some(TpaReq {
+        requester_id,
+        requester_lower: xb_api.own_str(parts[1]),
+        requester_name: xb_api.own_str(parts[2]),
+        kind,
+        expires_tick,
+        req_world: xb_api.own_str(parts[5]),
+        req_x,
+        req_y,
+        req_z,
+    })
+}
+
+/// Recomputes `ctx.arena_ticks_left` to the earliest pending TPA expiry tick (0 when none).
+pub fn refresh_next_tpa_expiry(mut ctx: xb_api.HotPluginContext) {
+    let targets = list_copy_of(ctx, KEY_TPA_TARGETS)
+    let earliest: u64 = 0u64
+    for i in 0u64..targets.len() {
+        let raw = ctx.kv.lookup(key_tpa(targets[i])) ?? ""
+        if !raw.is_empty() {
+            if decode_tpa(raw) is .Some(req) {
+                if earliest == 0u64 || req.expires_tick < earliest {
+                    earliest = req.expires_tick
+                }
+            }
+        }
+    }
+    ctx.arena_ticks_left = earliest
+}
+
+pub fn set_tpa_request(mut ctx: xb_api.HotPluginContext, target_lower: str, req: TpaReq) {
+    let exp = req.expires_tick
+    ctx.kv.insert(xb_api.own_str(key_tpa(target_lower)), xb_api.own_str(encode_tpa(req)))
+    list_add_unique(mut ctx, KEY_TPA_TARGETS, target_lower)
+    if ctx.arena_ticks_left == 0u64 || exp < ctx.arena_ticks_left {
+        ctx.arena_ticks_left = exp
+    }
+}
+
+pub fn get_tpa_request(ctx: xb_api.HotPluginContext, target_lower: str) -> Option<TpaReq> {
+    let raw = ctx.kv.lookup(key_tpa(target_lower)) ?? ""
+    if raw.is_empty() { return .None }
+    decode_tpa(raw)
+}
+
+pub fn take_tpa_request(mut ctx: xb_api.HotPluginContext, target_lower: str) -> Option<TpaReq> {
+    let raw = ctx.kv.remove(key_tpa(target_lower)) ?? ""
+    list_remove_item(mut ctx, KEY_TPA_TARGETS, target_lower)
+    refresh_next_tpa_expiry(mut ctx)
+    if raw.is_empty() { return .None }
+    decode_tpa(raw)
+}
+
+pub fn pending_tpa_count(ctx: xb_api.HotPluginContext) -> u64 {
+    list_len_of(ctx, KEY_TPA_TARGETS)
+}
+
+/// Expires all TPA requests whose `expires_tick <= now_tick` and notifies online participants.
+pub fn expire_due_tpa_requests(mut ctx: xb_api.HotPluginContext, now_tick: u64) {
+    let targets = list_copy_of(ctx, KEY_TPA_TARGETS)
+    for i in 0u64..targets.len() {
+        let tgt = targets[i]
+        if get_tpa_request(ctx, tgt) is .Some(req) {
+            if now_tick >= req.expires_tick {
+                let _ = ctx.kv.remove(key_tpa(tgt))
+                list_remove_item(mut ctx, KEY_TPA_TARGETS, tgt)
+                if is_player_online(ctx, tgt) {
+                    if resolve_player_id(ctx, tgt) is .Some(tid) {
+                        ctx.emit_message(tid, "[Basics] Teleport request from ${req.requester_name} expired.")
+                    }
+                }
+                if is_player_online(ctx, req.requester_lower) && req.requester_id > 0u64 {
+                    let tgt_name = resolve_display_name(ctx, tgt)
+                    ctx.emit_message(req.requester_id, "[Basics] Your teleport request to $tgt_name expired.")
+                }
+            }
+        } else {
+            list_remove_item(mut ctx, KEY_TPA_TARGETS, tgt)
+        }
+    }
+    refresh_next_tpa_expiry(mut ctx)
+}
+
+pub fn clear_tpa_for_player(mut ctx: xb_api.HotPluginContext, player_lower: str) {
+    let _ = ctx.kv.remove(key_tpa(player_lower))
+    list_remove_item(mut ctx, KEY_TPA_TARGETS, player_lower)
+    let targets = list_copy_of(ctx, KEY_TPA_TARGETS)
+    for i in 0u64..targets.len() {
+        let tgt = targets[i]
+        if get_tpa_request(ctx, tgt) is .Some(req) {
+            if req.requester_lower == player_lower {
+                let _ = ctx.kv.remove(key_tpa(tgt))
+                list_remove_item(mut ctx, KEY_TPA_TARGETS, tgt)
+            }
+        }
+    }
+    refresh_next_tpa_expiry(mut ctx)
+}
+
+pub fn is_tpa_enabled(ctx: xb_api.HotPluginContext, player_lower: str) -> bool {
+    ctx.flags.lookup(key_tpa_toggle(player_lower)) ?? true
+}
+
+pub fn set_tpa_enabled(mut ctx: xb_api.HotPluginContext, player_lower: str, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(key_tpa_toggle(player_lower)), enabled)
+    let val = if enabled { "true" } else { "false" }
+    ctx.emit_save_plugin_data(pkey_tpa_toggle(player_lower), val)
+}
+
+// ---------------------------------------------------------------------------
+// Social, flags, nicknames, cooldowns, economy state
+// ---------------------------------------------------------------------------
+
+pub fn set_reply_partner(mut ctx: xb_api.HotPluginContext, player_lower: str, partner_lower: str) {
+    ctx.kv.insert(xb_api.own_str(key_reply_partner(player_lower)), xb_api.own_str(partner_lower))
+}
+
+pub fn get_reply_partner(ctx: xb_api.HotPluginContext, player_lower: str) -> Option<str> {
+    let raw = ctx.kv.lookup(key_reply_partner(player_lower)) ?? ""
+    if raw.is_empty() { .None } else { .Some(xb_api.own_str(raw)) }
+}
+
+pub fn is_ignoring(ctx: xb_api.HotPluginContext, receiver_lower: str, sender_lower: str) -> bool {
+    list_contains_item(ctx, key_ignores(receiver_lower), sender_lower)
+}
+
+pub fn toggle_ignore(mut ctx: xb_api.HotPluginContext, actor_lower: str, target_lower: str) -> bool {
+    let lk = key_ignores(actor_lower)
+    let now_ignored = if list_contains_item(ctx, lk, target_lower) {
+        list_remove_item(mut ctx, lk, target_lower)
+        false
+    } else {
+        list_add_unique(mut ctx, lk, target_lower)
+        true
+    }
+    let items = list_copy_of(ctx, lk)
+    if items.is_empty() {
+        ctx.emit_delete_plugin_data(pkey_ignores(actor_lower))
+    } else {
+        let joined = std.text.join(items, ",")
+        ctx.emit_save_plugin_data(pkey_ignores(actor_lower), joined)
+    }
+    now_ignored
+}
+
+pub fn is_socialspy(ctx: xb_api.HotPluginContext, player_lower: str) -> bool {
+    ctx.flags.lookup(key_socialspy(player_lower)) ?? false
+}
+
+pub fn set_socialspy(mut ctx: xb_api.HotPluginContext, player_lower: str, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(key_socialspy(player_lower)), enabled)
+    if enabled {
+        list_add_unique(mut ctx, KEY_SPIES, player_lower)
+    } else {
+        list_remove_item(mut ctx, KEY_SPIES, player_lower)
+    }
+    let val = if enabled { "true" } else { "false" }
+    ctx.emit_save_plugin_data(pkey_socialspy(player_lower), val)
+}
+
+pub fn list_socialspies(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    list_copy_of(ctx, KEY_SPIES)
+}
+
+pub fn get_nick(ctx: xb_api.HotPluginContext, player_lower: str) -> Option<str> {
+    let raw = ctx.kv.lookup(key_nick(player_lower)) ?? ""
+    if raw.is_empty() { .None } else { .Some(xb_api.own_str(raw)) }
+}
+
+pub fn set_nick(mut ctx: xb_api.HotPluginContext, player_lower: str, nick: str) {
+    if nick.is_empty() {
+        let _ = ctx.kv.remove(key_nick(player_lower))
+        ctx.emit_delete_plugin_data(pkey_nick(player_lower))
+    } else {
+        ctx.kv.insert(xb_api.own_str(key_nick(player_lower)), xb_api.own_str(nick))
+        ctx.emit_save_plugin_data(pkey_nick(player_lower), nick)
+    }
+}
+
+pub fn is_afk(ctx: xb_api.HotPluginContext, player_lower: str) -> bool {
+    ctx.flags.lookup(key_afk(player_lower)) ?? false
+}
+
+pub fn set_afk(mut ctx: xb_api.HotPluginContext, player_lower: str, afk: bool) {
+    ctx.flags.insert(xb_api.own_str(key_afk(player_lower)), afk)
+    if afk {
+        list_add_unique(mut ctx, KEY_AFK_LIST, player_lower)
+    } else {
+        list_remove_item(mut ctx, KEY_AFK_LIST, player_lower)
+    }
+}
+
+pub fn is_fly(ctx: xb_api.HotPluginContext, player_lower: str) -> bool {
+    ctx.flags.lookup(key_fly(player_lower)) ?? false
+}
+
+pub fn set_fly(mut ctx: xb_api.HotPluginContext, player_lower: str, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(key_fly(player_lower)), enabled)
+    let val = if enabled { "true" } else { "false" }
+    ctx.emit_save_plugin_data(pkey_fly(player_lower), val)
+}
+
+pub fn is_god(ctx: xb_api.HotPluginContext, player_lower: str) -> bool {
+    ctx.flags.lookup(key_god(player_lower)) ?? false
+}
+
+pub fn set_god(mut ctx: xb_api.HotPluginContext, player_lower: str, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(key_god(player_lower)), enabled)
+    let val = if enabled { "true" } else { "false" }
+    ctx.emit_save_plugin_data(pkey_god(player_lower), val)
+}
+
+pub fn get_balance(ctx: xb_api.HotPluginContext, player_lower: str) -> i64 {
+    ctx.scores.lookup(key_bal(player_lower)) ?? cfg_starting_bal(ctx)
+}
+
+pub fn set_balance(mut ctx: xb_api.HotPluginContext, player_lower: str, cents: i64) {
+    ctx.scores.insert(xb_api.own_str(key_bal(player_lower)), cents)
+    list_add_unique(mut ctx, KEY_PLAYERS, player_lower)
+    ctx.emit_save_plugin_data(pkey_bal(player_lower), "$cents")
+}
+
+pub fn get_kit_last_tick(ctx: xb_api.HotPluginContext, player_lower: str, kit_lower: str) -> Option<u64> {
+    let raw = ctx.kv.lookup(key_kit_cd(player_lower, kit_lower)) ?? ""
+    if raw.is_empty() { return .None }
+    parse_u64_safe(raw)
+}
+
+pub fn set_kit_last_tick(mut ctx: xb_api.HotPluginContext, player_lower: str, kit_lower: str, tick: u64) {
+    ctx.kv.insert(xb_api.own_str(key_kit_cd(player_lower, kit_lower)), xb_api.own_str("$tick"))
+    ctx.emit_save_plugin_data(pkey_kit_cd(player_lower, kit_lower), "$tick")
+}
+
+pub fn get_rtp_last_tick(ctx: xb_api.HotPluginContext, player_lower: str) -> Option<u64> {
+    let raw = ctx.kv.lookup(key_rtp_cd(player_lower)) ?? ""
+    if raw.is_empty() { return .None }
+    parse_u64_safe(raw)
+}
+
+pub fn set_rtp_last_tick(mut ctx: xb_api.HotPluginContext, player_lower: str, tick: u64) {
+    ctx.kv.insert(xb_api.own_str(key_rtp_cd(player_lower)), xb_api.own_str("$tick"))
+    ctx.emit_save_plugin_data(pkey_rtp_cd(player_lower), "$tick")
+}
+
+// ---------------------------------------------------------------------------
+// Hydration from `ctx.persisted_data` on `HOT_EVENT_LOAD`
+// ---------------------------------------------------------------------------
+
+priv fn parse_bool_val(raw: str) -> bool {
+    let low = norm_key(raw)
+    low == "true" || low == "1" || low == "yes" || low == "on"
+}
+
+/// Loads all keys present in `ctx.persisted_data` into live `HotPluginContext` state
+/// without emitting duplicate `SavePluginData` actions.
+pub fn load_from_persisted(mut ctx: xb_api.HotPluginContext) {
+    let keys: Vec<str> = xb_api.own_str_vec(ctx.persisted_data.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let v = ctx.persisted_data.lookup(k) ?? ""
+        if k == PKEY_CFG_MAX_HOMES {
+            if parse_i64_safe(v) is .Some(n) && n >= 0i64 {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_MAX_HOMES), n)
+            }
+        } else if k == PKEY_CFG_STARTING_BAL {
+            if parse_i64_safe(v) is .Some(n) && n >= 0i64 {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_STARTING_BAL), n)
+            }
+        } else if k == PKEY_CFG_MAX_BAL {
+            if parse_i64_safe(v) is .Some(n) && n > 0i64 {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_MAX_BAL), n)
+            }
+        } else if k == PKEY_CFG_MIN_PAY {
+            if parse_i64_safe(v) is .Some(n) && n >= 0i64 {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_MIN_PAY), n)
+            }
+        } else if k == PKEY_CFG_TPA_EXPIRY {
+            if parse_u64_safe(v) is .Some(n) && n > 0u64 {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_TPA_EXPIRY), n.cast_signed())
+            }
+        } else if k == PKEY_CFG_RTP_COOLDOWN {
+            if parse_u64_safe(v) is .Some(n) {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_RTP_COOLDOWN), n.cast_signed())
+            }
+        } else if k == PKEY_CFG_RTP_MIN_R {
+            if parse_i64_safe(v) is .Some(n) && n >= 0i64 {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_RTP_MIN_R), n)
+            }
+        } else if k == PKEY_CFG_RTP_MAX_R {
+            if parse_i64_safe(v) is .Some(n) && n >= 0i64 {
+                ctx.counters.insert(xb_api.own_str(KEY_CFG_RTP_MAX_R), n)
+            }
+        } else if k == PKEY_SPAWN {
+            if decode_loc(v) is .Some(_) {
+                ctx.kv.insert(xb_api.own_str(KEY_SPAWN), xb_api.own_str(v))
+            }
+        } else if k.starts_with("warp:") {
+            let warp = norm_key(k[5u64..k.len()])
+            if !warp.is_empty() && decode_loc(v) is .Some(_) {
+                ctx.kv.insert(xb_api.own_str(key_warp(warp)), xb_api.own_str(v))
+                list_add_unique(mut ctx, KEY_WARPS, warp)
+            }
+        } else if k.starts_with("home:") {
+            let rest = xb_api.own_str(k[5u64..k.len()])
+            let parts = rest.split(":")
+            if parts.len() == 2u64 && decode_loc(v) is .Some(_) {
+                let p = norm_key(parts[0])
+                let h = norm_key(parts[1])
+                if !p.is_empty() && !h.is_empty() {
+                    ctx.kv.insert(xb_api.own_str(key_home(p, h)), xb_api.own_str(v))
+                    list_add_unique(mut ctx, key_homes_list(p), h)
+                    list_add_unique(mut ctx, KEY_PLAYERS, p)
+                }
+            }
+        } else if k.starts_with("back:") {
+            let p = norm_key(k[5u64..k.len()])
+            if !p.is_empty() && decode_loc(v) is .Some(_) {
+                ctx.kv.insert(xb_api.own_str(key_back(p)), xb_api.own_str(v))
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("bal:") {
+            let p = norm_key(k[4u64..k.len()])
+            if !p.is_empty() {
+                if parse_i64_safe(v) is .Some(cents) && cents >= 0i64 {
+                    ctx.scores.insert(xb_api.own_str(key_bal(p)), cents)
+                    list_add_unique(mut ctx, KEY_PLAYERS, p)
+                }
+            }
+        } else if k.starts_with("nick:") {
+            let p = norm_key(k[5u64..k.len()])
+            if !p.is_empty() && !v.is_empty() {
+                ctx.kv.insert(xb_api.own_str(key_nick(p)), xb_api.own_str(v))
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("pname:") {
+            let p = norm_key(k[6u64..k.len()])
+            if !p.is_empty() && !v.is_empty() {
+                ctx.kv.insert(xb_api.own_str(key_pname(p)), xb_api.own_str(v))
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("ignore:") {
+            let p = norm_key(k[7u64..k.len()])
+            if !p.is_empty() && !v.is_empty() {
+                let items = v.split(",")
+                for j in 0u64..items.len() {
+                    let ig = norm_key(items[j])
+                    if !ig.is_empty() {
+                        list_add_unique(mut ctx, key_ignores(p), ig)
+                    }
+                }
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("flag:tpatoggle:") {
+            let p = norm_key(k[15u64..k.len()])
+            if !p.is_empty() {
+                ctx.flags.insert(xb_api.own_str(key_tpa_toggle(p)), parse_bool_val(v))
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("flag:socialspy:") {
+            let p = norm_key(k[15u64..k.len()])
+            if !p.is_empty() {
+                let enabled = parse_bool_val(v)
+                ctx.flags.insert(xb_api.own_str(key_socialspy(p)), enabled)
+                if enabled {
+                    list_add_unique(mut ctx, KEY_SPIES, p)
+                } else {
+                    list_remove_item(mut ctx, KEY_SPIES, p)
+                }
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("flag:fly:") {
+            let p = norm_key(k[9u64..k.len()])
+            if !p.is_empty() {
+                ctx.flags.insert(xb_api.own_str(key_fly(p)), parse_bool_val(v))
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("flag:god:") {
+            let p = norm_key(k[9u64..k.len()])
+            if !p.is_empty() {
+                ctx.flags.insert(xb_api.own_str(key_god(p)), parse_bool_val(v))
+                list_add_unique(mut ctx, KEY_PLAYERS, p)
+            }
+        } else if k.starts_with("kitcd:") {
+            let rest = xb_api.own_str(k[6u64..k.len()])
+            let parts = rest.split(":")
+            if parts.len() == 2u64 {
+                let p = norm_key(parts[0])
+                let kit = norm_key(parts[1])
+                if !p.is_empty() && !kit.is_empty() {
+                    if parse_u64_safe(v) is .Some(t) {
+                        ctx.kv.insert(xb_api.own_str(key_kit_cd(p, kit)), xb_api.own_str("$t"))
+                        list_add_unique(mut ctx, KEY_PLAYERS, p)
+                    }
+                }
+            }
+        } else if k.starts_with("rtpcd:") {
+            let p = norm_key(k[6u64..k.len()])
+            if !p.is_empty() {
+                if parse_u64_safe(v) is .Some(t) {
+                    ctx.kv.insert(xb_api.own_str(key_rtp_cd(p)), xb_api.own_str("$t"))
+                    list_add_unique(mut ctx, KEY_PLAYERS, p)
+                }
+            }
+        }
+    }
+    refresh_next_tpa_expiry(mut ctx)
+}

@@ -1,0 +1,552 @@
+/// Unit, zero-alloc, persistence, reload, and deterministic VM-fuzz tests for `xb_basics`.
+namespace xb_basics
+
+priv fn load_plugin(mut ctx: xb_api.HotPluginContext) {
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn join_player(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    id: u64,
+    name: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, tick, 2u64)
+    ctx.actor_id = id
+    ctx.actor_name = xb_api.own_str(name)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    id: u64,
+    name: str,
+    op_level: u8,
+    cmd: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = id
+    ctx.actor_name = xb_api.own_str(name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn copy_persisted_into(src: xb_api.HotPluginContext, mut dst: xb_api.HotPluginContext) {
+    let keys = xb_api.own_str_vec(src.persisted_data.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let v = src.persisted_data.lookup(k) ?? ""
+        dst.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+    }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "unrelated command passes through untouched" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    let ret = dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "/tellraw @a hi", "world", 0.0, 64.0, 0.0)
+    assert ret == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert !ctx.cancel_event
+    assert ctx.actions.is_empty()
+}
+
+test "homes respect default limit op bypass back tracking and deletion" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+
+    // Default home name is "home".
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "/sethome", "world", 10.5, 65.0, 20.5) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("home")
+
+    // Fill up remaining 2 default slots.
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "/sethome base", "world", 100.0, 70.0, -50.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 0u8, "/sethome mine", "world", -20.0, 12.0, 30.0) == xb_api.HOT_RET_CANCEL
+
+    // 4th home denied for non-op.
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "/sethome extra", "world", 1.0, 64.0, 1.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("limit reached")
+    assert list_homes(ctx, "alice").len() == 3u64
+
+    // Updating existing home is allowed at limit.
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "/sethome base", "nether", 5.0, 60.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("set")
+
+    // Op bypasses limit.
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 2u8, "/sethome extra", "world", 9.0, 64.0, 9.0) == xb_api.HOT_RET_CANCEL
+    assert list_homes(ctx, "alice").len() == 4u64
+
+    // /home teleports and records /back.
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "/home base", "world", 42.0, 80.0, 42.0) == xb_api.HOT_RET_CANCEL
+    let saw_tp = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .TeleportWorld { target, world, x, y, z, .. } {
+            assert target == 1u64 && world == "nether" && x == 5.0 && y == 60.0 && z == 5.0
+            saw_tp = true
+        }
+    }
+    assert saw_tp
+    assert get_back(ctx, "alice") is .Some(b) && b.world == "world" && b.x == 42.0 && b.y == 80.0
+
+    // /homes lists homes and /delhome removes one.
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, "Alice", 0u8, "/homes", "nether", 5.0, 60.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("base") && ctx.reply_text.contains("mine")
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "/delhome extra", "nether", 5.0, 60.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert list_homes(ctx, "alice").len() == 3u64
+}
+
+test "warps and spawn enforce op permissions and record back" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+
+    // Non-op cannot set warp or spawn.
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "/setwarp market", "world", 10.0, 64.0, 10.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "/setspawn", "world", 0.0, 70.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Op sets warp and spawn.
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "/setwarp market", "lobby", 15.0, 66.0, -8.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "/setspawn", "lobby", 0.5, 64.0, 0.5) == xb_api.HOT_RET_CANCEL
+
+    // Non-op warps and visits spawn.
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "/warps", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("market")
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 0u8, "/warp market", "world", 50.0, 64.0, 50.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[1] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 1u64 && world == "lobby" && x == 15.0 && y == 66.0 && z == -8.0
+    assert get_back(ctx, "alice") is .Some(b1) && b1.x == 50.0
+
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "/spawn", "world", 77.0, 64.0, 88.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[1] is .TeleportWorld { target, world, x, .. }
+        && target == 1u64 && world == "lobby" && x == 0.5
+    assert get_back(ctx, "alice") is .Some(b2) && b2.x == 77.0
+
+    // Non-op cannot delwarp; op can.
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, "Alice", 0u8, "/delwarp market", "lobby", 0.5, 64.0, 0.5) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "/delwarp market", "lobby", 0.5, 64.0, 0.5) == xb_api.HOT_RET_CANCEL
+    assert get_warp(ctx, "market").is_none()
+}
+
+test "tpa tpahere tpaccept tpdeny tpatoggle and 1200-tick expiry" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 10.0, 64.0, 10.0)
+    join_player(mut ctx, 2u64, 2u64, "Bob", "world", 100.0, 70.0, 100.0)
+
+    // /tpa Alice -> Bob, Bob accepts.
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "/tpa Bob", "world", 10.0, 64.0, 10.0) == xb_api.HOT_RET_CANCEL
+    assert pending_tpa_count(ctx) == 1u64
+    assert ctx.arena_ticks_left == 1210u64
+
+    assert dispatch_cmd(mut ctx, 20u64, 2u64, "Bob", 0u8, "/tpaccept", "world", 100.0, 70.0, 100.0) == xb_api.HOT_RET_CANCEL
+    assert pending_tpa_count(ctx) == 0u64
+    assert ctx.arena_ticks_left == 0u64
+    let saw_alice_tp = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .TeleportWorld { target, x, y, z, .. } {
+            if target == 1u64 && x == 100.0 && y == 70.0 && z == 100.0 {
+                saw_alice_tp = true
+            }
+        }
+    }
+    assert saw_alice_tp
+
+    // /tpahere Alice -> Bob, Bob accepts (Bob teleports to Alice).
+    assert dispatch_cmd(mut ctx, 30u64, 1u64, "Alice", 0u8, "/tpahere Bob", "nether", 25.0, 60.0, 25.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 40u64, 2u64, "Bob", 0u8, "/tpaccept", "world", 100.0, 70.0, 100.0) == xb_api.HOT_RET_CANCEL
+    let saw_bob_tp = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .TeleportWorld { target, world, x, y, z, .. } {
+            if target == 2u64 && world == "nether" && x == 25.0 && y == 60.0 && z == 25.0 {
+                saw_bob_tp = true
+            }
+        }
+    }
+    assert saw_bob_tp
+
+    // /tpdeny clears pending request.
+    assert dispatch_cmd(mut ctx, 50u64, 1u64, "Alice", 0u8, "/tpa Bob", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 55u64, 2u64, "Bob", 0u8, "/tpdeny", "world", 100.0, 70.0, 100.0) == xb_api.HOT_RET_CANCEL
+    assert pending_tpa_count(ctx) == 0u64
+
+    // Expiry on tick >= 100 + 1200.
+    assert dispatch_cmd(mut ctx, 100u64, 1u64, "Alice", 0u8, "/tpa Bob", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert pending_tpa_count(ctx) == 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1299u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert pending_tpa_count(ctx) == 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1300u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert pending_tpa_count(ctx) == 0u64
+    assert ctx.arena_ticks_left == 0u64
+
+    // /tpatoggle blocks incoming requests.
+    assert dispatch_cmd(mut ctx, 1305u64, 2u64, "Bob", 0u8, "/tpatoggle", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert !is_tpa_enabled(ctx, "bob")
+    assert dispatch_cmd(mut ctx, 1306u64, 1u64, "Alice", 0u8, "/tpa Bob", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("disabled")
+    assert pending_tpa_count(ctx) == 0u64
+}
+
+test "death back location and deterministic bounded rtp with cooldown" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 10.0, 64.0, 10.0)
+
+    // Death records /back location.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DEATH, 5u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.world_name = xb_api.own_str("world")
+    ctx.pos_x = 333.5
+    ctx.pos_y = 63.0
+    ctx.pos_z = -444.5
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "/back", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[1] is .TeleportWorld { target, x, y, z, .. }
+        && target == 1u64 && x == 333.5 && y == 63.0 && z == -444.5
+
+    // RTP bounds and determinism.
+    let c1 = compute_rtp_coords("alice", 100u64, DEFAULT_RTP_MIN_RADIUS, DEFAULT_RTP_MAX_RADIUS)
+    let c2 = compute_rtp_coords("alice", 100u64, DEFAULT_RTP_MIN_RADIUS, DEFAULT_RTP_MAX_RADIUS)
+    assert c1 == c2
+    let ax = abs_i64(c1.0)
+    let az = abs_i64(c1.1)
+    let cheb = if ax > az { ax } else { az }
+    assert cheb >= DEFAULT_RTP_MIN_RADIUS && cheb <= DEFAULT_RTP_MAX_RADIUS
+
+    assert dispatch_cmd(mut ctx, 100u64, 1u64, "Alice", 0u8, "/rtp", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Randomly teleported")
+    // Second RTP within cooldown rejected for non-op.
+    assert dispatch_cmd(mut ctx, 200u64, 1u64, "Alice", 0u8, "/rtp", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("cooldown")
+    // Allowed after cooldown expires.
+    assert dispatch_cmd(mut ctx, 6200u64, 1u64, "Alice", 0u8, "/rtp", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Randomly teleported")
+}
+
+test "social msg reply ignore socialspy nick afk and broadcast" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+    join_player(mut ctx, 2u64, 2u64, "Bob", "world", 0.0, 64.0, 0.0)
+    join_player(mut ctx, 3u64, 3u64, "Mod", "world", 0.0, 64.0, 0.0)
+
+    // Enable socialspy for Mod (op).
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "/socialspy", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 6u64, 3u64, "Mod", 2u8, "/socialspy", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert is_socialspy(ctx, "mod")
+
+    // Set nickname for Alice.
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 2u8, "/nick Star", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_nick(ctx, "alice") is .Some(nk) && nk == "Star"
+
+    // /msg sends to Bob and copies Mod (spy).
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "/msg Bob hello there", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("hello there")
+    let saw_bob = false
+    let saw_spy = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SendMessage { target, text } {
+            if target == 2u64 && text.contains("Star") && text.contains("hello there") {
+                saw_bob = true
+            }
+            if target == 3u64 && text.contains("[Spy]") && text.contains("hello there") {
+                saw_spy = true
+            }
+        }
+    }
+    assert saw_bob && saw_spy
+
+    // /r from Bob replies to Alice.
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, "Bob", 0u8, "/r hi back", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    let saw_alice = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SendMessage { target, text } {
+            if target == 1u64 && text.contains("hi back") {
+                saw_alice = true
+            }
+        }
+    }
+    assert saw_alice
+
+    // /ignore blocks further messages.
+    assert dispatch_cmd(mut ctx, 12u64, 2u64, "Bob", 0u8, "/ignore Alice", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 13u64, 1u64, "Alice", 0u8, "/tell Bob blocked", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("ignoring")
+
+    // /afk and /bc.
+    assert dispatch_cmd(mut ctx, 14u64, 1u64, "Alice", 0u8, "/afk", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert is_afk(ctx, "alice")
+    assert ctx.actions[0] is .Broadcast { text } && text.contains("AFK")
+    assert dispatch_cmd(mut ctx, 15u64, 3u64, "Mod", 2u8, "/bc Server restart soon", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .Broadcast { text } && text.contains("Server restart soon")
+
+    // /nick off clears nickname.
+    assert dispatch_cmd(mut ctx, 16u64, 1u64, "Alice", 2u8, "/nick off", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_nick(ctx, "alice").is_none()
+}
+
+test "utilities gamemode heal feed fly god and damage cancel" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+
+    // Non-op denied.
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "/gmc", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Op gamemode shortcuts.
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 2u8, "/gmc", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SetGamemode { target, gamemode } && target == 1u64 && gamemode == 1u8
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 2u8, "/gamemode spectator", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SetGamemode { target, gamemode } && target == 1u64 && gamemode == 3u8
+
+    // Heal & feed.
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 2u8, "/heal", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SetHealth { target, health, food } && target == 1u64 && health == 20.0f32 && food == 20
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 2u8, "/feed", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SetHealth { target, food, .. } && target == 1u64 && food == 20
+
+    // Fly & god toggle.
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 2u8, "/fly", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert is_fly(ctx, "alice")
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 2u8, "/god", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert is_god(ctx, "alice")
+
+    // God mode cancels HOT_EVENT_PLAYER_DAMAGE.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 9u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event && ctx.cancel_reason == "god_mode"
+
+    // Disabling god mode allows damage again.
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 2u8, "/god", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 11u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+}
+
+test "starter kit gives items and enforces cooldown including tick zero" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 0u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+
+    assert dispatch_cmd(mut ctx, 0u64, 1u64, "Alice", 0u8, "/kits", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("starter")
+
+    assert dispatch_cmd(mut ctx, 0u64, 1u64, "Alice", 0u8, "/kit starter", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    let item_count: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .GiveItem { .. } {
+            item_count += 1u64
+        }
+    }
+    assert item_count == 3u64
+
+    // Immediately re-claiming fails due to cooldown.
+    assert dispatch_cmd(mut ctx, 100u64, 1u64, "Alice", 0u8, "/kit starter", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("cooldown")
+
+    // Re-claiming after cooldown succeeds.
+    assert dispatch_cmd(mut ctx, DEFAULT_KIT_STARTER_COOLDOWN_TICKS, 1u64, "Alice", 0u8, "/kit starter", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Received kit")
+}
+
+test "economy fixed-point cents overflow safety pay baltop and eco" {
+    // Unit checks on parser/formatter/overflow math.
+    assert parse_amount_cents("0") is .Ok(v0) && v0 == 0i64
+    assert parse_amount_cents("10") is .Ok(v1) && v1 == 1000i64
+    assert parse_amount_cents("10.5") is .Ok(v2) && v2 == 1050i64
+    assert parse_amount_cents("$1,234.56") is .Ok(v3) && v3 == 123456i64
+    assert parse_amount_cents("-5") is .Err(_)
+    assert parse_amount_cents("1.234") is .Err(_)
+    assert parse_amount_cents("99999999999999999999") is .Err(_)
+    assert format_cents(0i64) == "$0.00"
+    assert format_cents(123456i64) == "$1,234.56"
+    assert format_cents(-505i64) == "-$5.05"
+    assert checked_deposit(std.i64.MAX, 1i64, std.i64.MAX) is .Err(_)
+    assert checked_withdraw(100i64, 101i64) is .Err(_)
+
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+    join_player(mut ctx, 2u64, 2u64, "Bob", "world", 0.0, 64.0, 0.0)
+    join_player(mut ctx, 3u64, 3u64, "Charlie", "world", 0.0, 64.0, 0.0)
+
+    // Starting balance is $100.00.
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "/bal", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("$100.00")
+
+    // /pay transfers exact cents.
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "/pay Bob 25.50", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_balance(ctx, "alice") == 7450i64
+    assert get_balance(ctx, "bob") == 12550i64
+
+    // Overdraft rejected.
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 0u8, "/pay Bob 500", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Insufficient")
+    assert get_balance(ctx, "alice") == 7450i64
+
+    // /eco commands require op.
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "/eco give Charlie 50", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, "Alice", 2u8, "/eco give Charlie 50", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_balance(ctx, "charlie") == 15000i64
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 2u8, "/eco take Charlie 24.50", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_balance(ctx, "charlie") == 12550i64
+
+    // /baltop sorts descending by balance, tie-breaking ascending by lowercase name.
+    assert dispatch_cmd(mut ctx, 11u64, 1u64, "Alice", 0u8, "/baltop 1", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("#1 Bob: $125.50")
+    assert ctx.reply_text.contains("#2 Charlie: $125.50")
+    assert ctx.reply_text.contains("#3 Alice: $74.50")
+
+    // /eco set and reset.
+    assert dispatch_cmd(mut ctx, 12u64, 1u64, "Alice", 2u8, "/eco set Bob 999.99", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_balance(ctx, "bob") == 99999i64
+    assert dispatch_cmd(mut ctx, 13u64, 1u64, "Alice", 2u8, "/eco reset Bob", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_balance(ctx, "bob") == DEFAULT_STARTING_BAL_CENTS
+}
+
+test "persistence round-trip via persisted_data and live HOT_EVENT_RELOAD" {
+    let ctx1 = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx1)
+    join_player(mut ctx1, 1u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+    assert dispatch_cmd(mut ctx1, 2u64, 1u64, "Alice", 2u8, "/setspawn", "lobby", 1.5, 65.0, 2.5) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx1, 3u64, 1u64, "Alice", 2u8, "/setwarp shop", "lobby", 10.0, 66.0, 20.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx1, 4u64, 1u64, "Alice", 0u8, "/sethome cabin", "world", -50.0, 72.0, 80.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx1, 5u64, 1u64, "Alice", 2u8, "/eco set Alice 432.10", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx1, 6u64, 1u64, "Alice", 2u8, "/god", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx1, 7u64, 1u64, "Alice", 2u8, "/nick Phoenix", "world", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    // Simulate full restart into a fresh HotPluginContext carrying persisted_data.
+    let ctx2 = xb_api.HotPluginContext.new("xb_basics")
+    copy_persisted_into(ctx1, mut ctx2)
+    load_plugin(mut ctx2)
+
+    assert get_spawn(ctx2) is .Some(sp) && sp.world == "lobby" && sp.x == 1.5
+    assert get_warp(ctx2, "shop") is .Some(wp) && wp.world == "lobby" && wp.x == 10.0
+    assert get_home(ctx2, "alice", "cabin") is .Some(hm) && hm.x == -50.0 && hm.z == 80.0
+    assert get_balance(ctx2, "alice") == 43210i64
+    assert is_god(ctx2, "alice")
+    assert get_nick(ctx2, "alice") is .Some(nk) && nk == "Phoenix"
+
+    // Live reload preserves runtime state and /basics reload increments counter.
+    ctx2.prepare_event(xb_api.HOT_EVENT_RELOAD, 10u64, 1u64)
+    assert handle_event(mut ctx2) == xb_api.HOT_RET_ALLOW
+    assert get_balance(ctx2, "alice") == 43210i64
+    assert dispatch_cmd(mut ctx2, 11u64, 1u64, "Alice", 2u8, "/basics reload", "lobby", 1.5, 65.0, 2.5) == xb_api.HOT_RET_CANCEL
+    assert ctx2.reply_text.contains("reloads=1")
+    assert dispatch_cmd(mut ctx2, 12u64, 1u64, "Alice", 0u8, "/basics status", "lobby", 1.5, 65.0, 2.5) == xb_api.HOT_RET_CANCEL
+    assert ctx2.reply_text.contains("spawn=true") && ctx2.reply_text.contains("warps=1")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle tick event allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 42u64, 0u64)
+    assert run_idle_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn run_basics_fuzz_ops(ops: [u8]) -> (i64, i64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_basics")
+    load_plugin(mut ctx)
+    join_player(mut ctx, 1u64, 1u64, "Alice", "world", 0.0, 64.0, 0.0)
+    join_player(mut ctx, 2u64, 2u64, "Bob", "world", 20.0, 64.0, 20.0)
+    let expected_total: i64 = get_balance(ctx, "alice") + get_balance(ctx, "bob")
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 10u64
+        let b = ops[idx].to_u64()
+        let op = b % 9u64
+        let actor_id: u64 = if (b % 2u64) == 0u64 { 1u64 } else { 2u64 }
+        let actor_name = if actor_id == 1u64 { "Alice" } else { "Bob" }
+        let other_name = if actor_id == 1u64 { "Bob" } else { "Alice" }
+        let coord = ((b / 16u64) % 16u64).to_f64()
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_id, actor_name, 0u8, "/sethome h${b % 4u64}", "world", coord, 64.0, coord)
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_id, actor_name, 0u8, "/delhome h${b % 4u64}", "world", coord, 64.0, coord)
+        } else if op == 2u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_id, actor_name, 0u8, "/tpa $other_name", "world", coord, 64.0, coord)
+        } else if op == 3u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_id, actor_name, 0u8, "/tpaccept", "world", coord, 64.0, coord)
+        } else if op == 4u64 {
+            let cents_part = ((b / 8u64) % 25u64) + 1u64
+            let _ = dispatch_cmd(mut ctx, step, actor_id, actor_name, 0u8, "/pay $other_name 0.${cents_part}", "world", 0.0, 64.0, 0.0)
+        } else if op == 5u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_id, actor_name, 2u8, "/god", "world", 0.0, 64.0, 0.0)
+        } else if op == 6u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_id, actor_name, 0u8, "/rtp", "world", coord, 64.0, coord)
+        } else if op == 7u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step + 1200u64, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else {
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        }
+
+        // Conservation invariant: /pay never creates or destroys cents.
+        let bal_a = get_balance(ctx, "alice")
+        let bal_b = get_balance(ctx, "bob")
+        assert bal_a >= 0i64 && bal_b >= 0i64
+        assert (bal_a + bal_b) == expected_total
+        assert list_homes(ctx, "alice").len() <= DEFAULT_MAX_HOMES.cast_unsigned()
+        assert list_homes(ctx, "bob").len() <= DEFAULT_MAX_HOMES.cast_unsigned()
+    }
+
+    (get_balance(ctx, "alice"), get_balance(ctx, "bob"), pending_tpa_count(ctx), ctx.events_handled)
+}
+
+test "fuzz xb_basics conservation homes tpa rtp and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_basics_fuzz_ops(ops.view_of())
+    let r2 = run_basics_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

@@ -1,45 +1,31 @@
-# beichen-basics
+# Beichen Basics
 
-Independent Rust/WASM server essentials plugin for BeichenMC with EssentialsX-compatible commands, dual permission nodes (`basics.*` and `essentials.*`), modular feature toggles, and optional built-in fixed-point economy.
+Native Blood server utility plugin for BeichenMC providing homes, warps, teleport requests, kits, and economy.
 
-Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
+**v1.0.0-alpha.1 · BeichenMC v1.0.0-alpha.1 · Linux x86_64 · MIT**
 
-## Features
+Provides homes, warps, spawn, teleport requests, random teleport, private messaging, AFK/nick/broadcast tools, player utilities, kits, and a fixed-point economy stored in plugin state across reloads.
 
-- **Modular `config.yml` toggles**: Enable or disable homes, warps, spawn, TPA, back, RTP, messaging, nick, AFK, kits, utilities, economy, and join/quit/MOTD messages independently.
-- **Teleportation**:
-  - Homes (`/sethome`, `/home`, `/delhome`, `/homes`) with per-group and per-permission limits.
-  - Warps (`/setwarp`, `/warp`, `/delwarp`, `/warps`) with optional per-warp permissions.
-  - Spawn (`/setspawn`, `/spawn`) with first-join and respawn-at-spawn options.
-  - Teleport requests (`/tpa`, `/tpahere`, `/tpaccept`, `/tpdeny`, `/tpatoggle`) with configurable expiry, warmups, and cancel-on-move.
-  - `/back` (last teleport or death location) and `/rtp` (bounded safe random teleport respecting world border and cooldowns).
-- **Social & Utilities**:
-  - Private messaging (`/msg`, `/w`, `/tell`, `/r`), `/ignore`, `/socialspy`, `/nick`, `/afk` (toggle + passive idle detection), `/broadcast` (`/bc`).
-  - Configurable `/kit` (`/kits`) with per-kit cooldowns and permissions.
-  - `/fly`, `/god`, `/heal`, `/feed`, `/gamemode` (`/gm`, `/gmc`, `/gms`, `/gma`, `/gmsp`), `/enderchest` (`/ec`), `/craft` (`/workbench`, `/wb`), `/trash` (`/disposal`), `/hat`, `/seen`, `/whois`.
-- **Optional Built-in Economy**:
-  - `/balance` (`/bal`, `/money`), `/pay`, `/baltop`, `/eco give|take|set|reset` using overflow-safe fixed-point cents accounting and YAML persistence.
-- **Performance Gate**: `PlayerMove`, `EntityDamage`, `GuiClick`, and `MenuClose` listeners remain dynamically muted via `events.set-listening` whenever idle.
+Commands: `/sethome`, `/home`, `/delhome`, `/homes`, `/setwarp`, `/warp`, `/delwarp`, `/warps`, `/setspawn`, `/spawn`, `/tpa`, `/tpahere`, `/tpaccept`, `/tpdeny`, `/tpatoggle`, `/back`, `/rtp`, `/msg` (`/w`, `/tell`), `/r`, `/ignore`, `/socialspy`, `/nick`, `/afk`, `/bc`, `/gm` (`/gmc`, `/gms`, `/gma`, `/gmsp`), `/heal`, `/feed`, `/fly`, `/god`, `/kit`, `/kits`, `/bal`, `/pay`, `/baltop`, `/eco`, `/basics [status|reload]`.
 
-## Build
+Native package: `xb_basics` (live-reloadable, `caps: []`).
 
-```bash
-rustup target add wasm32-wasip2
-cargo build --release -p basics --target wasm32-wasip2
+## Install
+
+Download `xb_basics.so` and `SHA256SUMS` from the [alpha release](https://github.com/beichenmc/beichen-basics/releases/tag/v1.0.0-alpha.1). Run `sha256sum -c SHA256SUMS` in the download directory. With the server stopped, copy the verified libraries into `plugins/` and start BeichenMC with `--plugin-dir ./plugins`. Replace files with the same names rather than loading duplicate copies.
+
+Native plugins run in the server process. Only load trusted code. Back up your data and test in a separate server directory before migrating; this alpha does not guarantee feature or data compatibility with [Rust/WASM v0.5](https://github.com/beichenmc/beichen-basics/tree/rust-v0.5).
+
+## Build and test
+
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16+ and GNU binutils. From the repository root:
+
+```sh
+./build.sh
 ```
 
-Output component: `target/wasm32-wasip2/release/basics.wasm`
-
-### Host Unit Tests (`basics-core`)
-
-```bash
-cargo test --target x86_64-pc-windows-gnu -p basics-core
-```
+This checks and tests the workspace, then writes the native libraries and checksums to `dist/`. The [BeichenMC SDK snapshot](https://github.com/beichenmc/beichenmc/tree/e2c9d90a37ef1d018fd225722fb59e318aa90fee/pkg/xb_api) is included in `vendor/` with `xb_math`. No engine checkout or Rust toolchain is required.
 
 ## Interoperability Notice
 
-This is an independent Rust implementation built for BeichenMC. No upstream source code is copied or bundled. Not affiliated with or endorsed by EssentialsX or its authors.
-
-## License
-
-MIT License (see `LICENSE`).
+This is an independent Blood implementation for BeichenMC. No third-party plugin source is bundled. Command and protocol names identify compatibility only; no affiliation or endorsement is implied.
